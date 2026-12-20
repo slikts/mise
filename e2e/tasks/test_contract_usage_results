@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# The spec should teach a caller how to request a record, including the selector.
+require_cmd nu
+require_cmd nus
+require_cmd jq
+
+cat >mise.toml <<'TOML'
+[tasks.compile]
+run = "touch ran"
+[tasks.package]
+description = "Package two words"
+depends = ["compile"]
+run = "touch ran"
+TOML
+
+mise usage >mise.kdl
+mise tasks info --json package >info.json
+mise tasks plan --json package >plan.json
+assert "jq -r '.description' info.json" "Package two words"
+assert "jq -r '.edges[].kind' plan.json" "depends"
+assert_contains "mise tasks info package" "Package two words"
+cat >check.nu <<'NU'
+use mise.nu ["mise tasks info" "mise tasks plan"]
+use std/assert
+
+let info = (mise tasks info package)
+let plan = (mise tasks plan package)
+assert equal $info (open info.json)
+assert equal $plan (open plan.json)
+assert equal ($plan.tasks | get name | sort) [compile package]
+assert equal ($plan.edges | get kind) [depends]
+NU
+
+# The same caller must work with the stock overlay and with only the published spec.
+nus overlay mise.kdl --switch=--json --framing json >results.kdl
+nus generate mise.kdl --overlay results.kdl -o mise.nu
+assert_succeed "nu -n check.nu"
+assert_fail "nu -n -c 'use mise.nu \"mise tasks info\"; mise tasks info missing'" "missing"
+assert "test ! -e ran"
+rm mise.nu results.kdl
+
+nus generate mise.kdl -o mise.nu
+assert_succeed "nu -n check.nu"
+assert_fail "nu -n -c 'use mise.nu \"mise tasks info\"; mise tasks info missing'" "missing"
+assert "test ! -e ran"
