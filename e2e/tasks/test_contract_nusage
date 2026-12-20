@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# One command path and one typed record, even when flags repeat. No host exports
+# in mise.toml. The two exports on the stock control belong to older nus versions.
+require_cmd nu
+require_cmd nus
+require_cmd jq
+
+cat >inspect.nu <<'NU'
+#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "show" {
+#USAGE   arg (int)"<id>"
+#USAGE   flag "--tag <tag>" var=#true
+#USAGE }
+export def show [usage] {
+  {cmd: $usage.cmd, id: $usage.args.id, tags: $usage.flags.tag, task: $mise.task}
+    | to json -r | save -f $"($mise.task.name).json"
+}
+NU
+chmod +x inspect.nu
+cat >mise.toml <<'TOML'
+[task_templates.query]
+tags = ["query"]
+file = "inspect.nu"
+
+[tasks.lookup]
+extends = "query"
+description = "Inspect one item"
+
+[tasks.report]
+extends = "query"
+description = "Report on one item"
+depends = [{ task = "lookup", args = ["show", "3", "--tag", "child"] }]
+TOML
+
+# Stock control. The original words reach the real Nusage interpreter.
+assert_succeed "NUS_MISE='{}' NUS_MISE_VARS='[]' mise run lookup show 7 --tag 'two words' --tag x --tag x"
+assert_json "jq '{cmd, id, tags, name: .task.name}' lookup.json" \
+  '{"cmd":["show"],"id":7,"tags":["two words","x","x"],"name":"lookup"}'
+rm lookup.json
+assert_succeed "NUS_MISE='{}' NUS_MISE_VARS='[]' mise run report show 7 --tag 'two words' --tag x --tag x"
+assert_json "jq '{cmd, id, tags, name: .task.name}' lookup.json" \
+  '{"cmd":["show"],"id":3,"tags":["child"],"name":"lookup"}'
+rm lookup.json report.json
+assert_fail "NUS_MISE='{}' NUS_MISE_VARS='[]' mise run lookup show invalid --tag x" "invalid"
+assert "test ! -e lookup.json"
+
+# The same declarations must acquire their own metadata without additional wiring.
+assert_succeed "mise run report show 7 --tag 'two words' --tag x --tag x"
+assert_json "jq '{cmd, id, tags, name: .task.name, role: .task.tags, description: .task.description}' report.json" \
+  '{"cmd":["show"],"id":7,"tags":["two words","x","x"],"name":"report","role":["query"],"description":"Report on one item"}'
+assert_json "jq '{id, tags, name: .task.name, description: .task.description}' lookup.json" \
+  '{"id":3,"tags":["child"],"name":"lookup","description":"Inspect one item"}'
+rm lookup.json
+assert_fail "mise run lookup show invalid --tag x" "invalid"
+assert "test ! -e lookup.json"
