@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# An explanation compares to the last success, even after another dry run or a failure.
+require_cmd jq
+mkdir src
+echo a >src/a
+echo b >src/b
+echo c >src/c
+echo stable >src/untouched
+cat >mise.toml <<'TOML'
+[settings]
+task.source_freshness_hash_contents = true
+
+[tasks.build]
+sources = ["src/*"]
+outputs = ["result"]
+cache = { enabled = true, env = ["MODE"] }
+run = 'test ! -f fail && cat src/* >result'
+TOML
+
+explain() {
+  mise run --task-cache local-only --dry-run --task-cache-explain-json build
+}
+
+export MODE=private-one
+explain >cold.json
+assert "test ! -e result"
+mise run --task-cache local-only build
+explain >clean.json
+assert "jq -r .task clean.json" build
+assert_succeed "jq -e -s '.[0].cache_key == .[1].cache_key' cold.json clean.json"
+
+# One same-size edit predates the success marker, the other is new.
+echo A >src/a
+touch -t 200101010000 src/a
+echo B >src/b
+rm src/c
+echo d >src/new
+touch src/untouched
+explain >before.json
+assert_succeed "jq -e -s '.[0].cache_key != .[1].cache_key' clean.json before.json"
+touch fail
+assert_fail "mise run --task-cache local-only build"
+rm fail
+explain >after.json
+assert_succeed "jq -e -s '.[0].cache_key == .[1].cache_key' before.json after.json"
+
+# Null is unavailable. An empty set means a comparison actually ran.
+assert_succeed "jq -e 'has(\"changes\") and .changes == null' cold.json"
+empty_delta='{"added":[],"modified":[],"removed":[]}'
+assert_json "jq '.changes.sources | {added,modified,removed}' clean.json" "$empty_delta"
+for file in before after; do
+  assert_json "jq '.changes.sources | {added,modified:(.modified | sort),removed}' $file.json" \
+    '{"added":["src/new"],"modified":["src/a","src/b"],"removed":["src/c"]}'
+done
+
+mise run --task-cache local-only build
+rm result
+export MODE=private-two
+explain >repair.json
+assert_json "jq '.changes.sources | {added,modified,removed}' repair.json" "$empty_delta"
+assert_json "jq .changes.outputs.missing repair.json" '["result"]'
+assert_json "jq .changes.environment repair.json" '["MODE"]'
+assert_not_contains "cat repair.json" private-
