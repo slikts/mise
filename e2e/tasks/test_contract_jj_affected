@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# A merge contains both parent contributions. Only work on top of it is new.
+require_cmd jj
+require_cmd jq
+export JJ_USER="Mise E2E" JJ_EMAIL="test@example.com"
+jj git init --no-colocate .
+assert "test ! -e .git"
+mkdir lib app other
+cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["*"]
+lockfile = false
+[monorepo.projects."custom:lib"]
+root = "lib"
+[monorepo.projects."custom:app"]
+root = "app"
+depends = ["custom:lib"]
+[monorepo.projects."custom:other"]
+root = "other"
+TOML
+for project in lib app other; do
+  cat >"$project/mise.toml" <<'TOML'
+[tasks.check]
+run = "touch executed"
+TOML
+done
+echo base >lib/input
+base=$(jj log -r @ --no-graph -T commit_id)
+jj new "$base"
+echo left >app/left
+left=$(jj log -r @ --no-graph -T commit_id)
+jj new "$base"
+echo right >other/right
+right=$(jj log -r @ --no-graph -T commit_id)
+jj new "$left" "$right"
+
+# Stock control. Independent parents differ but the merge has no edits of its own.
+assert_empty "jj diff --summary"
+assert_contains "jj diff --from $left --to @ --summary" other/right
+assert_contains "jj diff --from $right --to @ --summary" app/left
+assert "mise tasks plan --json '//...:check' | jq '.tasks | length'" 3
+
+# No JJ command between this edit and the query. A stale snapshot would select nothing.
+echo changed >lib/input
+mise run --affected --affected-json --affected-base '@-' --affected-head '@' '//...:check' >"$TMPDIR/selected.json"
+assert_json "jq '[.projects[].id] | sort' '$TMPDIR/selected.json'" '["custom:app","custom:lib"]'
+assert_json "jq '[.tasks[].name] | sort' '$TMPDIR/selected.json'" '["//app:check","//lib:check"]'
+assert_succeed "jq -e '.projects[] | select(.id==\"custom:app\") | any(.reasons[]; .type==\"dependent\" and .dependency==\"custom:lib\")' '$TMPDIR/selected.json'"
+assert "test ! -e app/executed && test ! -e lib/executed && test ! -e other/executed"
+
+# Explicit equal revisions have a known empty diff. A bad revision is a diagnostic.
+mise run --affected --affected-json --affected-base "$left" --affected-head "$left" '//...:check' >"$TMPDIR/empty.json"
+assert_json "jq '[.projects, .tasks]' '$TMPDIR/empty.json'" '[[],[]]'
+assert_fail "mise run --affected --affected-json --affected-base 'missing_base' --affected-head '@' '//...:check'" "missing_base"
