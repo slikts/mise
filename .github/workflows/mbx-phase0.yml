@@ -1,0 +1,131 @@
+name: mbx-phase0-wan-bench
+
+on:
+  push:
+    branches: ["bench/mbx-phase0"]
+
+jobs:
+  wan-bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CACHE_URL: https://mbx-bench.liet.us
+      MBX_REMOTE_URL: https://mbx-bench.liet.us
+      MBX_REMOTE_NAMESPACE: bench
+      MBX_REMOTE_TOKEN: ${{ secrets.MBX_BENCH_TOKEN }}
+      MBX_REMOTE_MODE: read-write
+      MBX_REMOTE_TRUST_WRITES: "true"
+    steps:
+      - name: Runner environment
+        run: |
+          uname -a
+          nproc
+          free -h
+          curl -sS https://ipinfo.io/json || true
+          echo
+
+      - name: Setup mbx (remote backend)
+        uses: jdx/mr-boxington-action@v1
+        with:
+          backend: remote
+          remote-url: https://mbx-bench.liet.us
+          namespace: bench
+          token: ${{ secrets.MBX_BENCH_TOKEN }}
+          remote-mode: read-write
+
+      - name: Verify mbx doctor and negotiated capabilities
+        run: |
+          mbx --version
+          mbx doctor
+          curl -sS "$CACHE_URL/v1/capabilities" \
+            -H "Authorization: Bearer $MBX_REMOTE_TOKEN" \
+            -H "mbx-cache-protocol: 1" \
+            -H "mbx-cache-namespace: bench"
+          echo
+
+      - name: Latency (10x GET /v1/capabilities)
+        run: |
+          for i in $(seq 1 10); do
+            curl -sS -o /dev/null \
+              -w "req=$i http=%{http_code} connect=%{time_connect}s tls=%{time_appconnect}s ttfb=%{time_starttransfer}s total=%{time_total}s\n" \
+              "$CACHE_URL/v1/capabilities" \
+              -H "Authorization: Bearer $MBX_REMOTE_TOKEN" \
+              -H "mbx-cache-protocol: 1" \
+              -H "mbx-cache-namespace: bench"
+          done
+
+      - name: Single-stream PUT & GET (64 MiB and 256 MiB)
+        run: |
+          for mb in 64 256; do
+            f="/tmp/blob-${mb}m.bin"
+            dd if=/dev/urandom of="$f" bs=1M count="$mb" status=none
+            h=$(sha256sum "$f" | awk '{print $1}')
+            sz=$(stat -c %s "$f")
+            echo "=== SINGLE-STREAM ${mb} MiB (PUT: runner -> yamato) ==="
+            curl -sS -o /dev/null \
+              -w "PUT ${mb}MiB http=%{http_code} time=%{time_total}s speed=%{speed_upload}B/s\n" \
+              -X PUT "$CACHE_URL/v1/blobs/sha256/$h/$sz" \
+              -H "Authorization: Bearer $MBX_REMOTE_TOKEN" \
+              -H "mbx-cache-protocol: 1" \
+              -H "mbx-cache-namespace: bench" \
+              -H "If-None-Match: *" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@$f"
+            echo "=== SINGLE-STREAM ${mb} MiB (GET: yamato -> runner) ==="
+            curl -sS -o "/tmp/got-${mb}m.bin" \
+              -w "GET ${mb}MiB http=%{http_code} time=%{time_total}s speed=%{speed_download}B/s\n" \
+              "$CACHE_URL/v1/blobs/sha256/$h/$sz" \
+              -H "Authorization: Bearer $MBX_REMOTE_TOKEN" \
+              -H "mbx-cache-protocol: 1" \
+              -H "mbx-cache-namespace: bench"
+            cmp "$f" "/tmp/got-${mb}m.bin" && echo "SHA256 verified OK"
+            rm -f "$f" "/tmp/got-${mb}m.bin"
+          done
+
+      - name: Parallel 4-stream PUT & GET (4 x 64 MiB = 256 MiB)
+        run: |
+          mkdir -p /tmp/p4
+          for i in 1 2 3 4; do
+            dd if=/dev/urandom of="/tmp/p4/b$i.bin" bs=1M count=64 status=none
+            sha256sum "/tmp/p4/b$i.bin" | awk '{print $1}' > "/tmp/p4/b$i.sha"
+          done
+
+          echo "=== PARALLEL 4x64 MiB PUT (runner -> yamato) ==="
+          t0=$(date +%s%3N)
+          for i in 1 2 3 4; do
+            h=$(cat "/tmp/p4/b$i.sha")
+            sz=$(stat -c %s "/tmp/p4/b$i.bin")
+            curl -sS -o /dev/null \
+              -w "PUT#$i http=%{http_code} time=%{time_total}s speed=%{speed_upload}B/s\n" \
+              -X PUT "$CACHE_URL/v1/blobs/sha256/$h/$sz" \
+              -H "Authorization: Bearer $MBX_REMOTE_TOKEN" \
+              -H "mbx-cache-protocol: 1" \
+              -H "mbx-cache-namespace: bench" \
+              -H "If-None-Match: *" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@/tmp/p4/b$i.bin" &
+          done
+          wait
+          t1=$(date +%s%3N)
+          awk -v ms=$((t1 - t0)) 'BEGIN { printf "AGGREGATE 4x64MiB PUT: %.2fs (%.1f MiB/s = %.1f Mbps)\n", ms/1000, 256/(ms/1000), 256*8*1.048576/(ms/1000) }'
+
+          echo "=== PARALLEL 4x64 MiB GET (yamato -> runner) ==="
+          t0=$(date +%s%3N)
+          for i in 1 2 3 4; do
+            h=$(cat "/tmp/p4/b$i.sha")
+            sz=$(stat -c %s "/tmp/p4/b$i.bin")
+            curl -sS -o "/tmp/p4/got$i.bin" \
+              -w "GET#$i http=%{http_code} time=%{time_total}s speed=%{speed_download}B/s\n" \
+              "$CACHE_URL/v1/blobs/sha256/$h/$sz" \
+              -H "Authorization: Bearer $MBX_REMOTE_TOKEN" \
+              -H "mbx-cache-protocol: 1" \
+              -H "mbx-cache-namespace: bench" &
+          done
+          wait
+          t1=$(date +%s%3N)
+          awk -v ms=$((t1 - t0)) 'BEGIN { printf "AGGREGATE 4x64MiB GET: %.2fs (%.1f MiB/s = %.1f Mbps)\n", ms/1000, 256/(ms/1000), 256*8*1.048576/(ms/1000) }'
+
+          for i in 1 2 3 4; do
+            cmp "/tmp/p4/b$i.bin" "/tmp/p4/got$i.bin"
+          done
+          echo "ALL 4 STREAMS VERIFIED OK"
