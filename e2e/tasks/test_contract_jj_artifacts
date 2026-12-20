@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# The action key governs reuse. Change and commit IDs identify where a result came from.
+require_cmd jj
+require_cmd jq
+export JJ_USER="Mise E2E" JJ_EMAIL="test@example.com"
+jj git init --no-colocate .
+printf '/dist/\n/runs\n' >.gitignore
+cat >mise.toml <<'TOML'
+[tasks.build]
+sources = ["input"]
+outputs = ["dist"]
+cache = { enabled = true }
+run = '''
+echo ran >>runs
+mkdir -p dist
+cp input dist/tool
+chmod +x dist/tool
+ln -sf tool dist/current
+test "$(cat input)" != fail
+'''
+TOML
+echo control >input
+
+build() {
+  mise run --task-cache local-only build
+}
+explain() {
+  mise run --task-cache local-only --dry-run --task-cache-explain-json build
+}
+
+# Stock control. Restoring a deleted directory really avoids a second execution.
+export MISE_TASK_CACHE_DIR="$TMPDIR/stock"
+build
+rm -r dist
+build
+assert "cat runs" ran
+assert "cat dist/current" control
+assert "test -x dist/tool && test -L dist/current"
+
+# Proposed store selection and inspection. The revision is an ordinary JJ tree.
+export MISE_TASK_CACHE_STORE=jj
+export MISE_TASK_CACHE_DIR="$TMPDIR/first"
+echo one >input
+source_commit=$(jj log -r @ --no-graph -T commit_id)
+change=$(jj log -r @ --no-graph -T change_id)
+build
+assert "cat dist/current" one
+explain >"$TMPDIR/entry"
+assert "jq -r .store.kind '$TMPDIR/entry'" jj
+assert "jq -r .store.source_commit '$TMPDIR/entry'" "$source_commit"
+assert "jq -r .store.source_change '$TMPDIR/entry'" "$change"
+revision=$(jq -er '.store.revision' "$TMPDIR/entry")
+assert "jj file show -r '$revision' dist/tool" one
+assert "jj file list -r '$revision' | sort" $'dist/current\ndist/tool'
+assert "jj log -r @ --no-graph -T commit_id" "$source_commit"
+assert_not_contains "jj file list -r @" dist/tool
+assert_empty "jj log -r 'ancestors(@) & $revision' --no-graph -T commit_id"
+
+# Start cold, including the filesystem cache. Restore exactly the declared directory.
+export MISE_TASK_CACHE_DIR="$TMPDIR/cold" MISE_CACHE_DIR="$TMPDIR/cold-state"
+rm dist/tool dist/current
+echo stale >dist/extra
+build
+assert "cat runs" $'ran\nran'
+assert "cat dist/current" one
+assert "test -x dist/tool && test -L dist/current && test ! -e dist/extra"
+assert "jj log -r @ --no-graph -T commit_id" "$source_commit"
+
+# Same change, different contents. The earlier tree stays readable.
+echo two >input
+assert "jj log -r @ --no-graph -T change_id" "$change"
+build
+assert "cat dist/current" two
+explain >"$TMPDIR/second"
+assert_succeed "jq -es '.[0].cache_key != .[1].cache_key and .[0].store.revision != .[1].store.revision' '$TMPDIR/entry' '$TMPDIR/second'"
+assert "jj file show -r '$revision' dist/tool" one
+
+echo fail >input
+jj log -r @ --no-graph -T commit_id >/dev/null
+assert_fail "mise run --task-cache local-only build"
+explain >"$TMPDIR/failed"
+assert_succeed "jq -e '.store.kind == \"jj\" and .store.revision == null' '$TMPDIR/failed'"
