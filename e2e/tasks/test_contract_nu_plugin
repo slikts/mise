@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# The same query must follow the caller through directory and profile changes.
+require_cmd nu
+require_cmd nus
+for directory in left right; do
+  mkdir "$directory"
+  cat >"$directory/mise.toml" <<TOML
+[tasks.inspect]
+description = "$directory"
+run = "touch ran"
+TOML
+done
+cat >right/mise.test.toml <<'TOML'
+[tasks.inspect]
+description = "right profile"
+run = "touch ran"
+TOML
+
+cat >queries.nu <<'NU'
+use std/assert
+cd left
+let expected = (^mise tasks info --json inspect | from json)
+assert equal (mise tasks info inspect) $expected
+assert equal (mise tasks plan inspect) (^mise tasks plan --json inspect | from json)
+assert equal $expected.description left
+cd ../right
+assert equal (mise tasks info inspect).description right
+$env.MISE_ENV = 'test'
+assert equal (mise tasks info inspect).description 'right profile'
+hide-env MISE_ENV
+assert equal (mise tasks info inspect).description right
+open --raw mise.toml | str replace '"right"' '"edited"' | collect | save -f mise.toml
+assert equal (mise tasks info inspect).description edited
+let missing = try { mise tasks info missing | ignore; false } catch { true }
+assert $missing
+cd ../left
+assert equal (mise tasks info inspect).description left
+NU
+
+# Run the complete scenario against the CLI fallback before requiring native commands.
+cp right/mise.toml original
+mise usage >mise.kdl
+nus overlay mise.kdl --switch=--json --framing json >results.kdl
+nus generate mise.kdl --overlay results.kdl -o mise.nu
+echo 'use mise.nu ["mise tasks info" "mise tasks plan"]' >stock.nu
+cat queries.nu >>stock.nu
+assert_succeed "nu -n stock.nu"
+assert "test ! -e left/ran && test ! -e right/ran"
+
+cp original right/mise.toml
+assert_succeed "command -v nu_plugin_mise"
+cat >>queries.nu <<'NU'
+# The plugin must still answer if a new CLI process cannot be located on PATH.
+assert equal (which 'mise tasks info' | get 0.type) plugin
+assert equal (which 'mise tasks plan' | get 0.type) plugin
+$env.PATH = []
+assert equal (mise tasks info inspect).description left
+assert equal (mise tasks plan inspect).tasks.0.name inspect
+NU
+assert_succeed 'nu -n --plugins "$(command -v nu_plugin_mise)" queries.nu'
+assert "test ! -e left/ran && test ! -e right/ran"
