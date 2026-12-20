@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# A task's environment can consume the effective definition of this invocation.
+# Keep the config byte-identical across invocations so only the rendered label changes.
+require_cmd jq
+mkdir east west
+cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["east", "west"]
+
+[task_templates.report]
+tags = ["report"]
+env.SNAPSHOT = '{% if task is defined %}{{ task | json_encode }}{% else %}null{% endif %}'
+env.PRIVATE = "private-marker"
+sources = ["input"]
+outputs = ["report.json"]
+run = 'echo "$MISE_TASK_NAME" >>calls && echo "$SNAPSHOT" >report.json'
+TOML
+
+for project in east west; do
+  echo input >"$project/input"
+  cat >"$project/mise.toml" <<'TOML'
+[tasks.prepare]
+run = "true"
+[tasks.report]
+extends = "report"
+description = "Render {{ env.LABEL }}"
+depends = ["prepare"]
+TOML
+done
+
+export LABEL=one
+# Stock control. Both tasks are discoverable and their dispatch identities differ.
+for project in east west; do
+  task="//$project:report"
+  mise tasks info "$task" --json >"$project/info.json"
+  assert "jq -r '.description' $project/info.json" "Render one"
+  assert "jq -r '.tags[]' $project/info.json" report
+  mise run --task-cache off "$task"
+  assert "cat $project/calls" "$task"
+done
+
+for project in east west; do
+  assert_succeed "jq -e --slurpfile info $project/info.json '
+    .name == \$info[0].name and .tags == \$info[0].tags and
+    .description == \$info[0].description and .depends == [\"prepare\"] and
+    .sources == [\"input\"] and .outputs == \$info[0].outputs and
+    .config_sources == \$info[0].config_sources and
+    (has(\"env\") or has(\"run\") or has(\"secrets\") | not)
+  ' $project/report.json"
+  assert_not_contains "cat $project/report.json" private-marker
+done
+
+# An unchanged snapshot stays fresh. A new one must reach the task even without artifacts.
+mise run --task-cache off //east:report
+assert "wc -l <east/calls | tr -d ' '" 1
+LABEL=two mise run --task-cache off //east:report
+assert "jq -r .description east/report.json" "Render two"
+assert "jq -r .description west/report.json" "Render one"
+assert "wc -l <east/calls | tr -d ' '" 2
