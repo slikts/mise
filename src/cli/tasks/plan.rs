@@ -39,6 +39,15 @@ use crate::task::task_plan::{NO_COMMANDS, OutputsKind, PlannedTask, TaskPlan};
         help = "Print the plan of \"deploy staging\" as JSON"
     ),
     example("mise tasks plan lint ::: test", help = "Plan a run of two tasks"),
+    output("human", default, help = "Human-readable task plan"),
+    output(
+        "json",
+        media_type = "application/json",
+        framing = "json",
+        select = "--json",
+        help = "Structured task plan",
+        schema = r#"{"type":"object"}"#
+    ),
     unknown_flags = "value"
 )]
 pub(super) struct TasksPlan {

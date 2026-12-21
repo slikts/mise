@@ -267,4 +267,65 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn task_inspection_commands_declare_json_outputs() {
+        for spec in [
+            super::spec(),
+            super::completion_spec(),
+            super::completion_spec().to_string().parse().unwrap(),
+        ] {
+            let tasks = &spec.cmd.subcommands["tasks"];
+            for name in ["info", "plan"] {
+                let cmd = &tasks.subcommands[name];
+                assert!(
+                    cmd.flags.iter().any(|flag| {
+                        flag.long.iter().any(|long| long == "json") && flag.arg.is_none()
+                    }),
+                    "tasks {name}: missing boolean --json flag"
+                );
+
+                let human = cmd
+                    .outputs
+                    .iter()
+                    .find(|output| output.name == "human")
+                    .unwrap_or_else(|| panic!("tasks {name}: missing human output"));
+                assert!(
+                    human.default,
+                    "tasks {name}: human output should be default"
+                );
+                assert_eq!(human.framing, usage::Framing::Text, "tasks {name}");
+                assert!(human.select.is_none(), "tasks {name}");
+
+                let json = cmd
+                    .outputs
+                    .iter()
+                    .find(|output| output.name == "json")
+                    .unwrap_or_else(|| panic!("tasks {name}: missing json output"));
+                assert!(
+                    !json.default,
+                    "tasks {name}: json output must not be default"
+                );
+                assert_eq!(
+                    json.media_type.as_deref(),
+                    Some("application/json"),
+                    "tasks {name}"
+                );
+                assert_eq!(json.framing, usage::Framing::Json, "tasks {name}");
+                assert_eq!(json.select.as_deref(), Some("--json"), "tasks {name}");
+                assert_eq!(
+                    json.select_argv(cmd),
+                    Some(usage::Selector::Present {
+                        flag: "--json".to_string()
+                    }),
+                    "tasks {name}"
+                );
+                assert_eq!(
+                    json.schema.as_deref(),
+                    Some(r#"{"type":"object"}"#),
+                    "tasks {name}"
+                );
+            }
+        }
+    }
 }

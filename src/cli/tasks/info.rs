@@ -27,6 +27,15 @@ use crate::ui::info;
     example(
         r###"mise tasks info test --json"###,
         help = r###"Get the full structured task definition"###
+    ),
+    output("human", default, help = "Human-readable task definition"),
+    output(
+        "json",
+        media_type = "application/json",
+        framing = "json",
+        select = "--json",
+        help = "Full structured task definition",
+        schema = r#"{"type":"object"}"#
     )
 )]
 pub(super) struct TasksInfo {

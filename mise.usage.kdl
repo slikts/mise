@@ -8461,6 +8461,10 @@ Prints the task's description, source file, dependencies, sources, outputs, run 
         arg <TASK> help="Name of the task to get information about"
         example "mise tasks info test" help="Show the test task and the file that defines it"
         example "mise tasks info test --json" help="Get the full structured task definition"
+        output human help="Human-readable task definition" default=#true
+        output json media_type="application/json" framing=json help="Full structured task definition" select=--json {
+            schema "{\"type\":\"object\"}"
+        }
     }
     cmd log help="Print the output of a task's last run" effect=read {
         long_help #"""
@@ -8574,6 +8578,10 @@ See https://mise.jdx.dev/tasks/architecture.html#plan-a-run
         example "mise tasks plan build" help="Show the tasks \"build\" would run, with their sources and outputs"
         example "mise tasks plan --json deploy staging" help="Print the plan of \"deploy staging\" as JSON"
         example "mise tasks plan lint ::: test" help="Plan a run of two tasks"
+        output human help="Human-readable task plan" default=#true
+        output json media_type="application/json" framing=json help="Structured task plan" select=--json {
+            schema "{\"type\":\"object\"}"
+        }
     }
     cmd run hide=#true disable_help_flag=#true restart_token=::: help="Run tasks; an alias for `mise run`" unknown_flags=value {
         alias r
