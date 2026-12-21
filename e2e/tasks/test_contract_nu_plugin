@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# The same query must follow the caller through directory and profile changes.
+# The same query must follow the caller through directory, profile, and trust changes.
 require_cmd nu
 require_cmd nus
-for directory in left right; do
+for directory in left right untrusted; do
   mkdir "$directory"
   cat >"$directory/mise.toml" <<TOML
+[env]
+PROJECT = "$directory"
+
 [tasks.inspect]
 description = "$directory"
 run = "touch ran"
@@ -15,6 +18,17 @@ cat >right/mise.test.toml <<'TOML'
 description = "right profile"
 run = "touch ran"
 TOML
+
+# Override the harness-wide trust and auto-yes defaults for this fixture only.
+export MISE_TRUSTED_CONFIG_PATHS="$PWD/left:$PWD/right"
+export MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION
+
+# Confirm genuine trust separation directly against the CLI before Nu queries run.
+assert_matches "mise -C left trust --show" ': trusted$'
+assert_matches "mise -C untrusted trust --show" ': untrusted$'
+assert_fail "mise -C untrusted tasks info --json inspect" "not trusted"
+assert_fail "mise -C untrusted tasks plan --json inspect" "not trusted"
 
 cat >queries.nu <<'NU'
 use std/assert
@@ -29,11 +43,24 @@ $env.MISE_ENV = 'test'
 assert equal (mise tasks info inspect).description 'right profile'
 hide-env MISE_ENV
 assert equal (mise tasks info inspect).description right
-open --raw mise.toml | str replace '"right"' '"edited"' | collect | save -f mise.toml
+open --raw mise.toml | str replace 'description = "right"' 'description = "edited"' | collect | save -f mise.toml
 assert equal (mise tasks info inspect).description edited
 let missing = try { mise tasks info missing | ignore; false } catch { true }
 assert $missing
+cd ../untrusted
+let cli_denied_info = (^mise tasks info --json inspect | complete)
+let cli_denied_plan = (^mise tasks plan --json inspect | complete)
+assert not equal $cli_denied_info.exit_code 0
+assert ($cli_denied_info.stderr | str contains 'not trusted')
+assert not equal $cli_denied_plan.exit_code 0
+assert ($cli_denied_plan.stderr | str contains 'not trusted')
+let denied_info = try { mise tasks info inspect | ignore; false } catch { true }
+let denied_plan = try { mise tasks plan inspect | ignore; false } catch { true }
+assert $denied_info
+assert $denied_plan
 cd ../left
+assert equal (mise tasks info inspect) (^mise tasks info --json inspect | from json)
+assert equal (mise tasks plan inspect) (^mise tasks plan --json inspect | from json)
 assert equal (mise tasks info inspect).description left
 NU
 
@@ -45,12 +72,12 @@ nus generate mise.kdl --overlay results.kdl -o mise.nu
 echo 'use mise.nu ["mise tasks info" "mise tasks plan"]' >stock.nu
 cat queries.nu >>stock.nu
 assert_succeed "nu -n stock.nu"
-assert "test ! -e left/ran && test ! -e right/ran"
+assert "test ! -e left/ran && test ! -e right/ran && test ! -e untrusted/ran"
 
 cp original right/mise.toml
 assert_succeed "command -v nu_plugin_mise"
 cat >>queries.nu <<'NU'
-# The plugin must still answer if a new CLI process cannot be located on PATH.
+# This checks PATH lookup. It cannot detect a subprocess started by absolute path.
 assert equal (which 'mise tasks info' | get 0.type) plugin
 assert equal (which 'mise tasks plan' | get 0.type) plugin
 $env.PATH = []
@@ -58,4 +85,4 @@ assert equal (mise tasks info inspect).description left
 assert equal (mise tasks plan inspect).tasks.0.name inspect
 NU
 assert_succeed 'nu -n --plugins "$(command -v nu_plugin_mise)" queries.nu'
-assert "test ! -e left/ran && test ! -e right/ran"
+assert "test ! -e left/ran && test ! -e right/ran && test ! -e untrusted/ran"
