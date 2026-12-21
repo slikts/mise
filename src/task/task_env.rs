@@ -322,6 +322,10 @@ impl Task {
         // Values that use `{{ secrets.X }}` are left out: they are rendered just before
         // spawn, so they never reach the env map, the Tera context or any cache.
         let env_directives = self.render_env_directives();
+        if !env_directives.is_empty() {
+            let task_ctx = self.task_context(config).await?;
+            tera_ctx.insert("task", &task_ctx);
+        }
 
         // Resolve environment directives using the same system as global env
         let env_results = EnvResults::resolve(
@@ -788,5 +792,98 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(env.get("USAGE_TARGET").map(String::as_str), Some("upper"));
         assert_eq!(env.get("OTHER").map(String::as_str), Some("keep"));
+    }
+
+    #[tokio::test]
+    async fn render_env_exposes_safe_resolved_task_context() {
+        use crate::config::Config;
+        use crate::config::config_file::mise_toml::EnvList;
+        use crate::config::env_directive::EnvDirective;
+        use crate::task::task_dep::TaskDep;
+        use crate::task::task_sources::TaskOutputs;
+        use crate::task::{RunEntry, Task};
+        use indexmap::IndexMap;
+        use std::path::PathBuf;
+
+        let config = Config::get().await.unwrap();
+        let ts = config.get_toolset().await.unwrap();
+        let task = Task {
+            name: "//east:report".into(),
+            display_name: "//east:report".into(),
+            description: "Render one".into(),
+            tags: vec!["report".into()],
+            config_source: PathBuf::from("/repo/east/mise.toml"),
+            additional_config_sources: vec![PathBuf::from("/repo/mise.toml")],
+            config_root: Some(PathBuf::from("/repo/east")),
+            depends: vec![TaskDep {
+                task: "prepare".into(),
+                args: vec!["dep-arg-sentinel".into()],
+                env: IndexMap::from([("DEP_PRIVATE".into(), "dep-env-sentinel".into())]),
+                optional: false,
+                tags: vec![],
+            }],
+            sources: vec!["input".into()],
+            outputs: TaskOutputs::Files(vec!["report.json".into()]),
+            secrets: Some(
+                serde_json::from_str::<mise_config::task::TaskSecrets>(r#"["REPORT_SECRET"]"#)
+                    .unwrap(),
+            ),
+            vars: EnvList(vec![EnvDirective::Val(
+                "FROM_TASK".into(),
+                "{% if task is defined %}yes{% else %}no{% endif %}".into(),
+                Default::default(),
+            )]),
+            env: EnvList(vec![
+                EnvDirective::Val(
+                    "SNAPSHOT".into(),
+                    "{% if task is defined %}{{ task | json_encode }}{% else %}null{% endif %}"
+                        .into(),
+                    Default::default(),
+                ),
+                EnvDirective::Val(
+                    "SEEN_IN_VARS".into(),
+                    "{{ vars.FROM_TASK }}".into(),
+                    Default::default(),
+                ),
+                EnvDirective::Val(
+                    "PRIVATE".into(),
+                    "private-marker".into(),
+                    Default::default(),
+                ),
+            ]),
+            run: vec![RunEntry::Script("echo body-sentinel".into())],
+            ..Default::default()
+        };
+
+        let (env, _, _, _) = task.render_env(&config, ts).await.unwrap();
+        assert_eq!(env.get("SEEN_IN_VARS").map(String::as_str), Some("no"));
+
+        let snapshot_raw = env.get("SNAPSHOT").expect("SNAPSHOT rendered");
+        let snapshot: serde_json::Value = serde_json::from_str(snapshot_raw).unwrap();
+        assert_eq!(snapshot["name"], "//east:report");
+        assert_eq!(snapshot["tags"], serde_json::json!(["report"]));
+        assert_eq!(snapshot["description"], "Render one");
+        assert_eq!(snapshot["depends"], serde_json::json!(["prepare"]));
+        assert_eq!(snapshot["sources"], serde_json::json!(["input"]));
+        assert_eq!(snapshot["outputs"], serde_json::json!(["report.json"]));
+        assert_eq!(
+            snapshot["config_sources"],
+            serde_json::json!(["/repo/east/mise.toml", "/repo/mise.toml"])
+        );
+        assert!(snapshot.get("env").is_none());
+        assert!(snapshot.get("run").is_none());
+        assert!(snapshot.get("secrets").is_none());
+        for forbidden in [
+            "private-marker",
+            "dep-arg-sentinel",
+            "dep-env-sentinel",
+            "REPORT_SECRET",
+            "body-sentinel",
+        ] {
+            assert!(
+                !snapshot_raw.contains(forbidden),
+                "SNAPSHOT leaked {forbidden}: {snapshot_raw}"
+            );
+        }
     }
 }
