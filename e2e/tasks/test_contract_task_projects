@@ -4,7 +4,7 @@
 require_cmd git
 require_cmd jq
 git init -q
-mkdir editor extensions other
+mkdir alt editor extensions other
 cat >mise.toml <<'TOML'
 monorepo_root = true
 [monorepo]
@@ -28,6 +28,14 @@ run = 'echo "$MISE_TASK_NAME" >>"$OBSERVED"'
 [tasks.editor]
 extends = "component"
 description = "Own shared settings"
+TOML
+cat >alt/mise.toml <<'TOML'
+[tasks.check]
+run = 'echo "$MISE_TASK_NAME" >>"$OBSERVED"'
+
+[tasks.editor_alt]
+extends = "component"
+description = "Own alternate settings"
 TOML
 cat >extensions/mise.toml <<'TOML'
 [tasks.check]
@@ -56,36 +64,49 @@ git commit -qam 'edit settings'
 
 export OBSERVED="$TMPDIR/observed"
 fixed=(--affected --affected-committed --affected-base HEAD~1 --affected-head HEAD)
+set_extensions_depends() {
+  git restore extensions/mise.toml
+  printf 'depends = ["%s"]\n' "$1" >>extensions/mise.toml
+}
 
-# The stock aggregate excludes the unrelated editor. The wildcard includes it.
+# The stock aggregate excludes the unrelated editor. Native wildcards match both
+# exact names and prefixes directly, including the untagged ordinary namesake.
 mise run units
-assert "sort '$OBSERVED'" $'//editor:editor\n//extensions:extensions\n//other:other'
+assert "sort '$OBSERVED'" $'//alt:editor_alt\n//editor:editor\n//extensions:extensions\n//other:other'
 rm "$OBSERVED"
 mise run '//...:editor'
 assert "sort '$OBSERVED'" $'//editor:editor\nordinary'
 rm "$OBSERVED"
+mise run '//...:editor*'
+assert "sort '$OBSERVED'" $'//alt:editor_alt\n//editor:editor\nordinary'
+rm "$OBSERVED"
 
-# The wildcard prerequisite also runs the ordinary namesake. The independent
-# checks have no prerequisites. Stock Mise must still execute all three.
-echo 'depends = ["//...:editor"]' >>extensions/mise.toml
+# Both prerequisites run every match, including the ordinary namesake.
+set_extensions_depends '//...:editor*'
+mise run //extensions:extensions
+assert "sort '$OBSERVED'" $'//alt:editor_alt\n//editor:editor\n//extensions:extensions\nordinary'
+rm "$OBSERVED"
+
+set_extensions_depends '//...:editor'
 mise run //extensions:extensions
 assert "sort '$OBSERVED'" $'//editor:editor\n//extensions:extensions\nordinary'
 rm "$OBSERVED"
 mise run units
-assert "sort '$OBSERVED'" $'//editor:editor\n//extensions:extensions\n//other:other\nordinary'
+assert "sort '$OBSERVED'" $'//alt:editor_alt\n//editor:editor\n//extensions:extensions\n//other:other\nordinary'
 rm "$OBSERVED"
 
+# Keep the exact dependency used below. Stock Mise runs all four checks.
 mise run "${fixed[@]}" --affected-json check >"$TMPDIR/stock"
 assert "test ! -e '$OBSERVED'"
 assert_json "jq '[.tasks[].name] | sort' '$TMPDIR/stock'" \
-  '["//editor:check","//extensions:check","//other:check"]'
+  '["//alt:check","//editor:check","//extensions:check","//other:check"]'
 mise run "${fixed[@]}" check
-assert "sort '$OBSERVED'" $'//editor:check\n//extensions:check\n//other:check'
+assert "sort '$OBSERVED'" $'//alt:check\n//editor:check\n//extensions:check\n//other:check'
 rm "$OBSERVED"
 git restore extensions/mise.toml
 
-# The proposed selector reuses the aggregate above. Keep the Git range fixed.
-# The first query after each edit must select the same checks as a real run.
+# Hold the Git range fixed. The first query after each edit must select the
+# same checks as a real run. Only the aggregate's direct matches own projects.
 scope=(--projects-from units)
 verify_selection() {
   local plan="$TMPDIR/selection"
@@ -101,7 +122,7 @@ verify_selection() {
 }
 
 verify_selection '["task:editor"]' '//editor:check'
-echo 'depends = ["//...:editor"]' >>extensions/mise.toml
+set_extensions_depends '//...:editor'
 verify_selection '["task:editor","task:extensions"]' $'//editor:check\n//extensions:check'
 assert_succeed "jq -e '.projects[] | select(.id==\"task:extensions\") |
   any(.reasons[]; .type==\"dependent\" and .dependency==\"task:editor\")' '$TMPDIR/selection'"
@@ -110,6 +131,7 @@ mise tasks graph --json "${scope[@]}" >"$TMPDIR/graph"
 assert "test ! -e '$OBSERVED'"
 assert_json "jq '[.projects[] | {id, root, dependencies}] | sort_by(.id)' '$TMPDIR/graph'" '[
   {"id": "task:editor", "root": "editor", "dependencies": []},
+  {"id": "task:editor_alt", "root": "alt", "dependencies": []},
   {"id": "task:extensions", "root": "extensions", "dependencies": ["task:editor"]},
   {"id": "task:other", "root": "other", "dependencies": []}
 ]'
@@ -123,26 +145,38 @@ assert_succeed "jq -e '
 git restore extensions/mise.toml
 verify_selection '["task:editor"]' '//editor:check'
 
-# Missing and ambiguous participants fail before any task runs. Ordinary
-# execution must keep its wildcard behavior in both cases.
+# Missing, ambiguous, and duplicate participants fail before any task runs.
+# Ordinary execution must keep its wildcard behavior in every case.
 invalid_reference() {
   assert_fail "mise tasks graph ${scope[*]}" "$1"
+  assert_fail "mise run ${fixed[*]} --affected-json ${scope[*]} check" "$1"
   assert_fail "mise run ${fixed[*]} ${scope[*]} check" "$1"
   assert "test ! -e '$OBSERVED'"
 }
-echo 'depends = ["//...:editor"]' >>extensions/mise.toml
+
+# Only the untagged namesake //other:editor remains.
+set_extensions_depends '//...:editor'
 mv editor/mise.toml editor/held
-invalid_reference "no project matches //...:editor"
+invalid_reference '//...:editor'
 mise run //extensions:extensions
 assert "sort '$OBSERVED'" $'//extensions:extensions\nordinary'
 rm "$OBSERVED"
 
+# The two valid projects above both match //...:editor*.
 mv editor/held editor/mise.toml
-mkdir second
-cp editor/mise.toml second/mise.toml
-invalid_reference "ambiguous project"
-mise run '//...:editor'
-assert "sort '$OBSERVED'" $'//editor:editor\n//second:editor\nordinary'
+set_extensions_depends '//...:editor*'
+invalid_reference '//...:editor*'
+mise run '//...:editor*'
+assert "sort '$OBSERVED'" $'//alt:editor_alt\n//editor:editor\nordinary'
 rm "$OBSERVED"
 mise run //extensions:extensions
-assert "sort '$OBSERVED'" $'//editor:editor\n//extensions:extensions\n//second:editor\nordinary'
+assert "sort '$OBSERVED'" $'//alt:editor_alt\n//editor:editor\n//extensions:extensions\nordinary'
+rm "$OBSERVED"
+
+# Without any dependency, two projects still cannot claim task:editor.
+git restore extensions/mise.toml
+mkdir second
+cp editor/mise.toml second/mise.toml
+invalid_reference 'editor'
+mise run '//...:editor'
+assert "sort '$OBSERVED'" $'//editor:editor\n//second:editor\nordinary'
