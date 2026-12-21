@@ -35,6 +35,7 @@ pub mod run_report;
 pub mod task_affected;
 pub mod task_cache;
 mod task_cache_audit;
+mod task_cache_jj;
 pub(crate) mod task_cache_sandbox;
 mod task_cache_store;
 pub mod task_changes;

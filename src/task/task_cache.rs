@@ -4,6 +4,9 @@ use crate::dirs;
 use crate::duration;
 use crate::file::{self, ExtractOptions, ExtractionFormat};
 use crate::hash;
+use crate::task::task_cache_jj::{
+    JjStoreRequest, JjTaskCacheStore, TaskCacheStoreExplanation, TaskCacheStoreKind,
+};
 use crate::task::task_cache_sandbox::CacheSandboxKey;
 use crate::task::task_cache_store::{
     LocalTaskCacheStore, RemoteTaskCacheConfig, TASK_CACHE_STORE_VERSION, TaskCacheStore,
@@ -201,10 +204,15 @@ impl fmt::Display for TaskCacheMissReason {
     }
 }
 
+enum TaskArtifactCacheBackend {
+    Archive(Arc<dyn TaskCacheStore>),
+    Jj(JjTaskCacheStore),
+}
+
 pub struct TaskArtifactCache {
     root: PathBuf,
     cache_dir: PathBuf,
-    store: Arc<dyn TaskCacheStore>,
+    backend: TaskArtifactCacheBackend,
     key: String,
     action: Vec<u8>,
     explanation: Option<TaskCacheKeyExplanation>,
@@ -246,6 +254,8 @@ pub(crate) struct TaskCacheKeyExplanation {
     os: &'static str,
     arch: &'static str,
     changes: Option<TaskChanges>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store: Option<TaskCacheStoreExplanation>,
 }
 
 pub(crate) struct TaskArtifactCacheBuilder {
@@ -421,6 +431,79 @@ impl TaskArtifactCacheBuilder {
         };
         let encoded = canonical_json(&serde_json::to_value(&material)?)?;
         let key = hash::hash_blake3_to_str(std::str::from_utf8(&encoded)?);
+        let state_path = task_cache_state_path(task, &root);
+        let cache_dir = task_cache_dir();
+        let limits = task_cache_limits()?;
+        let store_kind = TaskCacheStoreKind::from_env()?;
+        let settings = Settings::get();
+        let (backend, store_explanation) = match store_kind {
+            TaskCacheStoreKind::Local => {
+                cleanup_abandoned_partial_writes_once(&cache_dir);
+                let local: Arc<dyn TaskCacheStore> =
+                    Arc::new(LocalTaskCacheStore::new(cache_dir.clone()));
+                let remote = if mode == TaskCacheMode::LocalOnly {
+                    None
+                } else if let Some(base_url) = settings.task.cache.remote_url.clone() {
+                    let namespace = settings
+                        .task
+                        .cache
+                        .remote_namespace
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|namespace| !namespace.is_empty())
+                        .ok_or_else(|| {
+                            eyre!(
+                                "task.cache.remote_namespace is required when task.cache.remote_url is set"
+                            )
+                        })?
+                        .to_string();
+                    let mode =
+                        crate::cache::effective_remote_cache_mode(settings.task.cache.remote_mode);
+                    let base_url = base_url.parse().wrap_err("invalid task.cache.remote_url")?;
+                    mode.map(|mode| RemoteTaskCacheConfig {
+                        remote: RemoteCacheConfig {
+                            base_url,
+                            namespace,
+                            token: settings.task.cache.remote_token.clone(),
+                            token_file: settings.task.cache.remote_token_file.clone(),
+                            oidc_audience: settings.task.cache.remote_oidc_audience.clone(),
+                            connect_timeout: settings.http_timeout(),
+                            read_timeout: settings.http_timeout(),
+                            download_timeout: settings.http_download_timeout(),
+                            retries: settings.http_retries(),
+                        },
+                        staging_dir: cache_dir.join("remote"),
+                        mode,
+                    })
+                } else {
+                    None
+                };
+                let store = compose_task_cache_stores(local, remote)?;
+                if store.version() != TASK_CACHE_STORE_VERSION {
+                    bail!(
+                        "unsupported task cache store version {}; expected {}",
+                        store.version(),
+                        TASK_CACHE_STORE_VERSION
+                    );
+                }
+                (TaskArtifactCacheBackend::Archive(store), None)
+            }
+            TaskCacheStoreKind::Jj => {
+                if mode != TaskCacheMode::LocalOnly && settings.task.cache.remote_url.is_some() {
+                    bail!(
+                        "MISE_TASK_CACHE_STORE=jj does not support remote HTTP task caching; \
+                         use --task-cache local-only or unset task.cache.remote_url"
+                    );
+                }
+                let jj_store = JjTaskCacheStore::open(&root)?;
+                let store_explanation = if explain {
+                    Some(jj_store.inspect(&key).await?)
+                } else {
+                    None
+                };
+                (TaskArtifactCacheBackend::Jj(jj_store), store_explanation)
+            }
+        };
         let explanation = if explain {
             Some(TaskCacheKeyExplanation {
                 format: CACHE_FORMAT_VERSION,
@@ -440,64 +523,15 @@ impl TaskArtifactCacheBuilder {
                 os: material.os,
                 arch: material.arch,
                 changes: invocation_changes.changes().cloned(),
+                store: store_explanation,
             })
         } else {
             None
         };
-        let state_path = task_cache_state_path(task, &root);
-        let cache_dir = task_cache_dir();
-        let limits = task_cache_limits()?;
-        cleanup_abandoned_partial_writes_once(&cache_dir);
-        let local: Arc<dyn TaskCacheStore> = Arc::new(LocalTaskCacheStore::new(cache_dir.clone()));
-        let settings = Settings::get();
-        let remote = if mode == TaskCacheMode::LocalOnly {
-            None
-        } else if let Some(base_url) = settings.task.cache.remote_url.clone() {
-            let namespace = settings
-                .task
-                .cache
-                .remote_namespace
-                .as_deref()
-                .map(str::trim)
-                .filter(|namespace| !namespace.is_empty())
-                .ok_or_else(|| {
-                    eyre!(
-                        "task.cache.remote_namespace is required when task.cache.remote_url is set"
-                    )
-                })?
-                .to_string();
-            let mode = crate::cache::effective_remote_cache_mode(settings.task.cache.remote_mode);
-            let base_url = base_url.parse().wrap_err("invalid task.cache.remote_url")?;
-            mode.map(|mode| RemoteTaskCacheConfig {
-                remote: RemoteCacheConfig {
-                    base_url,
-                    namespace,
-                    token: settings.task.cache.remote_token.clone(),
-                    token_file: settings.task.cache.remote_token_file.clone(),
-                    oidc_audience: settings.task.cache.remote_oidc_audience.clone(),
-                    connect_timeout: settings.http_timeout(),
-                    read_timeout: settings.http_timeout(),
-                    download_timeout: settings.http_download_timeout(),
-                    retries: settings.http_retries(),
-                },
-                staging_dir: cache_dir.join("remote"),
-                mode,
-            })
-        } else {
-            None
-        };
-        let store = compose_task_cache_stores(local, remote)?;
-        if store.version() != TASK_CACHE_STORE_VERSION {
-            bail!(
-                "unsupported task cache store version {}; expected {}",
-                store.version(),
-                TASK_CACHE_STORE_VERSION
-            );
-        }
         Ok(TaskArtifactCache {
             root,
             cache_dir,
-            store,
+            backend,
             key,
             action: encoded,
             explanation,
@@ -664,29 +698,53 @@ impl TaskArtifactCache {
         }
     }
 
+    /// Captures store-specific source provenance before executing a cache-miss task.
+    pub(crate) async fn prepare_store(&self, task: &Task) -> Result<()> {
+        match &self.backend {
+            TaskArtifactCacheBackend::Archive(_) => Ok(()),
+            TaskArtifactCacheBackend::Jj(jj_store) => {
+                let output_roots = resolve_output_roots(task, &self.root, false)?;
+                jj_store.capture_source(&output_roots).await
+            }
+        }
+    }
+
     pub(crate) async fn current_output(&self) -> Option<Vec<TaskCacheOutput>> {
-        let _entry_lock = self.entry_lock().ok()?;
-        if !file::read_to_string(&self.state_path).is_ok_and(|key| key.trim() == self.key)
-            || self.exceeded_max_age().ok()?
-        {
-            return None;
+        match &self.backend {
+            TaskArtifactCacheBackend::Archive(store) => {
+                let _entry_lock = self.entry_lock().ok()?;
+                if !file::read_to_string(&self.state_path).is_ok_and(|key| key.trim() == self.key)
+                    || self.exceeded_max_age().ok()?
+                {
+                    return None;
+                }
+                let entry = store
+                    .get(&self.key, self.action.len() as u64)
+                    .await
+                    .ok()??;
+                let manifest = self.read_manifest(&entry.manifest).ok()?;
+                if !manifest.roots.is_empty() && entry.artifact.is_none() {
+                    return None;
+                }
+                verify_artifact_checksum(
+                    &manifest,
+                    entry.artifact.as_ref().map(|artifact| artifact.path()),
+                )
+                .ok()?;
+                store.touch(&self.key);
+                Some(manifest.output)
+            }
+            TaskArtifactCacheBackend::Jj(jj_store) => {
+                if !file::read_to_string(&self.state_path).is_ok_and(|key| key.trim() == self.key) {
+                    return None;
+                }
+                let manifest = jj_store.current_manifest(&self.key).await.ok()??;
+                if manifest.format != CACHE_FORMAT_VERSION || manifest.key != self.key {
+                    return None;
+                }
+                Some(manifest.output)
+            }
         }
-        let entry = self
-            .store
-            .get(&self.key, self.action.len() as u64)
-            .await
-            .ok()??;
-        let manifest = self.read_manifest(&entry.manifest).ok()?;
-        if !manifest.roots.is_empty() && entry.artifact.is_none() {
-            return None;
-        }
-        verify_artifact_checksum(
-            &manifest,
-            entry.artifact.as_ref().map(|artifact| artifact.path()),
-        )
-        .ok()?;
-        self.store.touch(&self.key);
-        Some(manifest.output)
     }
 
     /// Whether the outputs in the working tree were last produced or restored under this key.
@@ -710,21 +768,31 @@ impl TaskArtifactCache {
     }
 
     pub(crate) async fn restore(&self, task: &Task) -> Result<TaskCacheRestore> {
+        match &self.backend {
+            TaskArtifactCacheBackend::Archive(store) => self.restore_archive(store, task).await,
+            TaskArtifactCacheBackend::Jj(jj_store) => self.restore_jj(jj_store, task).await,
+        }
+    }
+
+    async fn restore_archive(
+        &self,
+        store: &Arc<dyn TaskCacheStore>,
+        task: &Task,
+    ) -> Result<TaskCacheRestore> {
         let _entry_lock = self.entry_lock()?;
-        let entry = match self.store.get(&self.key, self.action.len() as u64).await {
+        let entry = match store.get(&self.key, self.action.len() as u64).await {
             Ok(Some(entry)) => entry,
             Ok(None) => {
                 return Ok(TaskCacheRestore::Miss(TaskCacheMissReason::EntryNotFound));
             }
             Err(err) => {
                 warn!("ignoring unreadable task cache entry {}: {err}", self.key);
-                let _ = self.store.remove(&self.key).await;
+                let _ = store.remove(&self.key).await;
                 return Ok(TaskCacheRestore::Miss(TaskCacheMissReason::CorruptEntry));
             }
         };
         if self.exceeded_max_age()? {
-            if let Err(err) = self
-                .store
+            if let Err(err) = store
                 .remove_local(&self.key, self.action.len() as u64)
                 .await
             {
@@ -748,7 +816,7 @@ impl TaskArtifactCache {
                 entry.artifact.as_ref().map(|artifact| artifact.path()),
             )?;
             if manifest.roots.is_empty() {
-                self.store.touch(&self.key);
+                store.touch(&self.key);
                 return Ok(TaskCacheHit {
                     output: manifest.output,
                     restored_bytes: manifest.restored_bytes,
@@ -780,31 +848,8 @@ impl TaskArtifactCache {
                     ..Default::default()
                 },
             )?;
-            for rel in &manifest.roots {
-                let restored = staging.path().join(rel);
-                if !restored.exists() && fs::symlink_metadata(&restored).is_err() {
-                    bail!("task cache archive is missing {}", rel.display());
-                }
-                ensure_no_symlink_ancestors(staging.path(), rel)?;
-                ensure_no_symlink_ancestors(&self.root, rel)?;
-            }
-            let output_matcher = build_output_matcher(&self.root, &task.outputs.patterns())?;
-            ensure_declared_outputs(task, staging.path(), &manifest.roots, &output_matcher)?;
-
-            let mut remove = resolve_output_roots(task, &self.root, false)?;
-            remove.extend(manifest.roots.iter().cloned());
-            let remove = remove_nested_roots(remove);
-            for rel in &remove {
-                ensure_no_symlink_ancestors(&self.root, rel)?;
-            }
-            install_transactionally(
-                &self.root,
-                staging.path(),
-                &manifest.roots,
-                &remove,
-                Some(&output_matcher),
-            )?;
-            self.store.touch(&self.key);
+            install_staged_outputs(task, &self.root, staging.path(), &manifest.roots)?;
+            store.touch(&self.key);
             Ok(TaskCacheHit {
                 output: manifest.output,
                 restored_bytes: manifest.restored_bytes,
@@ -816,7 +861,81 @@ impl TaskArtifactCache {
             Ok(output) => Ok(TaskCacheRestore::Hit(output)),
             Err(err) => {
                 warn!("ignoring corrupt task cache entry {}: {err}", self.key);
-                let _ = self.store.remove(&self.key).await;
+                let _ = store.remove(&self.key).await;
+                Ok(TaskCacheRestore::Miss(TaskCacheMissReason::CorruptEntry))
+            }
+        }
+    }
+
+    async fn restore_jj(
+        &self,
+        jj_store: &JjTaskCacheStore,
+        task: &Task,
+    ) -> Result<TaskCacheRestore> {
+        let manifest = match jj_store.current_manifest(&self.key).await {
+            Ok(Some(manifest)) => manifest,
+            Ok(None) => {
+                return Ok(TaskCacheRestore::Miss(TaskCacheMissReason::EntryNotFound));
+            }
+            Err(err) => {
+                warn!(
+                    "ignoring unreadable JJ task cache entry {}: {err}",
+                    self.key
+                );
+                let _ = jj_store.remove(&self.key).await;
+                return Ok(TaskCacheRestore::Miss(TaskCacheMissReason::CorruptEntry));
+            }
+        };
+        let restore: Result<TaskCacheHit> = async {
+            if manifest.format != CACHE_FORMAT_VERSION || manifest.key != self.key {
+                bail!("task cache manifest does not match cache key");
+            }
+            for root in &manifest.roots {
+                ensure_safe_relative(root)?;
+            }
+            if remove_nested_roots(manifest.roots.clone()) != manifest.roots {
+                bail!("task cache manifest contains duplicate or nested roots");
+            }
+            if manifest.roots.is_empty() {
+                return Ok(TaskCacheHit {
+                    output: manifest.output,
+                    restored_bytes: manifest.restored_bytes,
+                    saved_duration: std::time::Duration::from_nanos(manifest.execution_duration_ns),
+                });
+            }
+            let _output_lock = crate::lock_file::LockFile::new(
+                &self.root.join(".mise-task-artifact-cache-output"),
+            )
+            .lock()?;
+            let staging = tempfile::Builder::new()
+                .prefix(".mise-task-cache-")
+                .tempdir_in(&self.root)?;
+            let Some(materialized) = jj_store.materialize(&self.key, staging.path()).await? else {
+                bail!("JJ task cache entry disappeared during restore");
+            };
+            if materialized.format != CACHE_FORMAT_VERSION || materialized.key != self.key {
+                bail!("task cache manifest does not match cache key");
+            }
+            for root in &materialized.roots {
+                ensure_safe_relative(root)?;
+            }
+            if remove_nested_roots(materialized.roots.clone()) != materialized.roots {
+                bail!("task cache manifest contains duplicate or nested roots");
+            }
+            install_staged_outputs(task, &self.root, staging.path(), &materialized.roots)?;
+            Ok(TaskCacheHit {
+                output: materialized.output,
+                restored_bytes: materialized.restored_bytes,
+                saved_duration: std::time::Duration::from_nanos(materialized.execution_duration_ns),
+            })
+        }
+        .await;
+
+        match restore {
+            Ok(output) => Ok(TaskCacheRestore::Hit(output)),
+            Err(err) => {
+                warn!("ignoring corrupt JJ task cache entry {}: {err}", self.key);
+                let _ = jj_store.remove(&self.key).await;
                 Ok(TaskCacheRestore::Miss(TaskCacheMissReason::CorruptEntry))
             }
         }
@@ -843,60 +962,87 @@ impl TaskArtifactCache {
             ensure_no_symlink_ancestors(&self.root, root)?;
         }
 
-        let entry_lock = self.entry_lock()?;
-        let write = self.store.begin_write(&self.key)?;
+        match &self.backend {
+            TaskArtifactCacheBackend::Archive(store) => {
+                let entry_lock = self.entry_lock()?;
+                let write = store.begin_write(&self.key)?;
 
-        let output_bytes = output.iter().fold(0_u64, |total, line| {
-            let bytes = match line {
-                TaskCacheOutput::Stdout(line) | TaskCacheOutput::Stderr(line) => line.len() as u64,
-            };
-            total.saturating_add(bytes)
-        });
-        let archive_bytes = if !roots.is_empty() {
-            let output_matcher = build_output_matcher(&self.root, &task.outputs.patterns())?;
-            write_archive(
-                write.artifact_path(),
-                &self.root,
-                &roots,
-                &output_matcher,
-                &DirPruner::for_outputs(&self.root, &task.outputs.patterns()),
-            )?
-        } else {
-            0
-        };
-        let mut manifest = CacheManifest {
-            format: CACHE_FORMAT_VERSION,
-            key: self.key.clone(),
-            task_identity: task_cache_identity(task, &self.root),
-            artifact_checksum: None,
-            roots,
-            output: output.to_vec(),
-            restored_bytes: archive_bytes.saturating_add(output_bytes),
-            execution_duration_ns: execution_duration.as_nanos().min(u64::MAX as u128) as u64,
-        };
-        manifest.artifact_checksum = Some(calculate_artifact_checksum(
-            &manifest,
-            (!manifest.roots.is_empty()).then_some(write.artifact_path()),
-        )?);
-        self.store
-            .commit(
-                &self.key,
-                &self.action,
-                &write,
-                &serde_json::to_vec(&manifest)?,
-                !manifest.roots.is_empty(),
-            )
-            .await?;
-        drop(entry_lock);
-        if self.limits.configured()
-            && let Err(err) = enforce_task_cache_limits(&self.cache_dir, self.limits)
-        {
-            warn!(
-                "failed to enforce task cache limits in {}: {err}",
-                self.cache_dir.display()
-            );
+                let output_bytes = output.iter().fold(0_u64, |total, line| {
+                    let bytes = match line {
+                        TaskCacheOutput::Stdout(line) | TaskCacheOutput::Stderr(line) => {
+                            line.len() as u64
+                        }
+                    };
+                    total.saturating_add(bytes)
+                });
+                let archive_bytes = if !roots.is_empty() {
+                    let output_matcher =
+                        build_output_matcher(&self.root, &task.outputs.patterns())?;
+                    write_archive(
+                        write.artifact_path(),
+                        &self.root,
+                        &roots,
+                        &output_matcher,
+                        &DirPruner::for_outputs(&self.root, &task.outputs.patterns()),
+                    )?
+                } else {
+                    0
+                };
+                let mut manifest = CacheManifest {
+                    format: CACHE_FORMAT_VERSION,
+                    key: self.key.clone(),
+                    task_identity: task_cache_identity(task, &self.root),
+                    artifact_checksum: None,
+                    roots,
+                    output: output.to_vec(),
+                    restored_bytes: archive_bytes.saturating_add(output_bytes),
+                    execution_duration_ns: execution_duration.as_nanos().min(u64::MAX as u128)
+                        as u64,
+                };
+                manifest.artifact_checksum = Some(calculate_artifact_checksum(
+                    &manifest,
+                    (!manifest.roots.is_empty()).then_some(write.artifact_path()),
+                )?);
+                store
+                    .commit(
+                        &self.key,
+                        &self.action,
+                        &write,
+                        &serde_json::to_vec(&manifest)?,
+                        !manifest.roots.is_empty(),
+                    )
+                    .await?;
+                drop(entry_lock);
+                if self.limits.configured()
+                    && let Err(err) = enforce_task_cache_limits(&self.cache_dir, self.limits)
+                {
+                    warn!(
+                        "failed to enforce task cache limits in {}: {err}",
+                        self.cache_dir.display()
+                    );
+                }
+                Ok(())
+            }
+            TaskArtifactCacheBackend::Jj(jj_store) => {
+                let patterns = task.outputs.patterns();
+                let output_matcher = build_output_matcher(&self.root, &patterns)?;
+                let pruner = DirPruner::for_outputs(&self.root, &patterns);
+                let task_identity = task_cache_identity(task, &self.root);
+                jj_store
+                    .store(JjStoreRequest {
+                        key: &self.key,
+                        task_name: &task.name,
+                        task_identity: &task_identity,
+                        task_root: &self.root,
+                        roots: &roots,
+                        output,
+                        execution_duration,
+                        output_matcher: &output_matcher,
+                        pruner: &pruner,
+                    })
+                    .await
+            }
         }
-        Ok(())
     }
 
     fn entry_lock(&self) -> Result<fslock::LockFile> {
@@ -1592,6 +1738,18 @@ impl TaskCacheKeyExplanation {
                 );
             }
         }
+        if let Some(store) = &self.store {
+            lines.push(format!("  store: {}", store.kind));
+            if let Some(revision) = &store.revision {
+                lines.push(format!("  store revision: {revision}"));
+            }
+            if let Some(source_commit) = &store.source_commit {
+                lines.push(format!("  store source commit: {source_commit}"));
+            }
+            if let Some(source_change) = &store.source_change {
+                lines.push(format!("  store source change: {source_change}"));
+            }
+        }
         lines
     }
 }
@@ -1981,6 +2139,32 @@ fn ensure_declared_outputs(
         }
     }
     Ok(())
+}
+
+fn install_staged_outputs(
+    task: &Task,
+    root: &Path,
+    staging: &Path,
+    roots: &[PathBuf],
+) -> Result<()> {
+    for rel in roots {
+        let restored = staging.join(rel);
+        if !restored.exists() && fs::symlink_metadata(&restored).is_err() {
+            bail!("task cache entry is missing {}", rel.display());
+        }
+        ensure_no_symlink_ancestors(staging, rel)?;
+        ensure_no_symlink_ancestors(root, rel)?;
+    }
+    let output_matcher = build_output_matcher(root, &task.outputs.patterns())?;
+    ensure_declared_outputs(task, staging, roots, &output_matcher)?;
+
+    let mut remove = resolve_output_roots(task, root, false)?;
+    remove.extend(roots.iter().cloned());
+    let remove = remove_nested_roots(remove);
+    for rel in &remove {
+        ensure_no_symlink_ancestors(root, rel)?;
+    }
+    install_transactionally(root, staging, roots, &remove, Some(&output_matcher))
 }
 
 fn install_transactionally(
@@ -2531,6 +2715,7 @@ mod tests {
             os: "linux",
             arch: "x86_64",
             changes: None,
+            store: None,
         };
 
         let output = explanation.lines().join("\n");

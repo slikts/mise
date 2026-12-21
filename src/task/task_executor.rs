@@ -958,6 +958,9 @@ impl TaskExecutor {
                         if !self.quiet(Some(task)) {
                             self.eprint(task, &prefix, &format!("cache miss: {miss_reason}"));
                         }
+                        if self.task_cache.writes() {
+                            cache.prepare_store(task).await?;
+                        }
                         Some(cache)
                     }
                 }

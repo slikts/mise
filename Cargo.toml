@@ -304,6 +304,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
 self-replace = { version = "1", optional = true }
 tar = { version = "0.4", optional = true }
 zipsign-api = { version = "0.3", optional = true }
+jj-lib = { version = "0.48", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 exec = "0.3"
@@ -368,6 +369,7 @@ test-log = "0.2"
 junction = "2"
 
 [features]
+jj = ["dep:jj-lib", "futures-util/io"]
 self_update = ["dep:self-replace", "dep:tar", "dep:zipsign-api"]
 default = ["native-tls", "vfox/vendored-lua", "self_update"]
 native-tls = [
