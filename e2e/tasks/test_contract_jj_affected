@@ -36,19 +36,19 @@ right=$(jj log -r @ --no-graph -T commit_id)
 jj new "$left" "$right"
 
 # Stock control. Independent parents differ but the merge has no edits of its own.
-assert_empty "jj diff --summary"
+assert_empty "jj diff -r @ --summary"
 assert_contains "jj diff --from $left --to @ --summary" other/right
 assert_contains "jj diff --from $right --to @ --summary" app/left
 assert_contains "jj diff --from $base --to $right --summary" other/right
 assert "mise tasks plan --json '//...:check' | jq '.tasks | length'" 3
 
-# Query the clean merge before editing. Comparing against either parent alone leaks app/left or other/right.
-mise run --affected --affected-json --affected-base '@-' --affected-head '@' '//...:check' >"$TMPDIR/clean.json"
+# The default compares with the merged parent tree. Either single parent leaks an edit.
+mise run --affected --affected-json '//...:check' >"$TMPDIR/clean.json"
 assert_json "jq '[.projects, .tasks]' '$TMPDIR/clean.json'" '[[],[]]'
 
 # No JJ command between this edit and the query. A stale snapshot would select nothing.
 echo changed >lib/input
-mise run --affected --affected-json --affected-base '@-' --affected-head '@' '//...:check' >"$TMPDIR/selected.json"
+mise run --affected --affected-json '//...:check' >"$TMPDIR/selected.json"
 assert_json "jq '[.projects[].id] | sort' '$TMPDIR/selected.json'" '["custom:app","custom:lib"]'
 assert_json "jq '[.tasks[].name] | sort' '$TMPDIR/selected.json'" '["//app:check","//lib:check"]'
 assert_json "jq '.projects[] | select(.id==\"custom:app\") | .reasons' '$TMPDIR/selected.json'" \
@@ -62,3 +62,7 @@ mise run --affected --affected-json --affected-base "$left" --affected-head "$le
 assert_json "jq '[.projects, .tasks]' '$TMPDIR/empty.json'" '[[],[]]'
 assert_fail "mise run --affected --affected-json --affected-base 'missing_base' --affected-head '@' '//...:check'" "missing_base"
 assert "test ! -e app/executed && test ! -e lib/executed && test ! -e other/executed"
+
+# The same default selection must govern execution.
+mise run --affected '//...:check'
+assert "test -e app/executed && test -e lib/executed && test ! -e other/executed"
