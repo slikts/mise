@@ -18,7 +18,19 @@ mise tasks info --json package >info.json
 mise tasks plan --json package >plan.json
 assert "jq -r '.description' info.json" "Package two words"
 assert "jq -r '.edges[].kind' plan.json" "depends"
-assert_contains "mise tasks info package" "Package two words"
+
+# Human output must stay distinct from JSON for both commands.
+mise tasks info package >info.txt
+assert_contains "cat info.txt" "Task: package"
+assert_contains "cat info.txt" "Description: Package two words"
+assert_fail "jq -e . info.txt"
+mise tasks plan package >plan.txt
+assert_contains "cat plan.txt" "depends: compile"
+assert_fail "jq -e . plan.txt"
+
+assert_fail "mise tasks info missing" "missing"
+assert_fail "mise tasks plan missing" "missing"
+
 cat >check.nu <<'NU'
 use mise.nu ["mise tasks info" "mise tasks plan"]
 use std/assert
@@ -36,10 +48,12 @@ nus overlay mise.kdl --switch=--json --framing json >results.kdl
 nus generate mise.kdl --overlay results.kdl -o mise.nu
 assert_succeed "nu -n check.nu"
 assert_fail "nu -n -c 'use mise.nu \"mise tasks info\"; mise tasks info missing'" "missing"
+assert_fail "nu -n -c 'use mise.nu \"mise tasks plan\"; mise tasks plan missing'" "missing"
 assert "test ! -e ran"
 rm mise.nu results.kdl
 
 nus generate mise.kdl -o mise.nu
 assert_succeed "nu -n check.nu"
 assert_fail "nu -n -c 'use mise.nu \"mise tasks info\"; mise tasks info missing'" "missing"
+assert_fail "nu -n -c 'use mise.nu \"mise tasks plan\"; mise tasks plan missing'" "missing"
 assert "test ! -e ran"
