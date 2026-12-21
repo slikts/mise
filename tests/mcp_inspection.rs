@@ -18,12 +18,13 @@ struct Project {
     dir: PathBuf,
     experimental: bool,
     trusted: bool,
+    env: Vec<(&'static str, &'static str)>,
 }
 
 impl Project {
     fn new(config: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().canonicalize().unwrap().join("project");
+        let dir = dunce::canonicalize(root.path()).unwrap().join("project");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("mise.toml"), config).unwrap();
         Self {
@@ -31,11 +32,12 @@ impl Project {
             dir,
             experimental: true,
             trusted: true,
+            env: vec![],
         }
     }
 
     fn command(&self) -> Command {
-        let root = self.root.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(self.root.path()).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_mise"));
         cmd.current_dir(&self.dir)
             .env_clear()
@@ -49,8 +51,21 @@ impl Project {
             .env("MISE_HISTORY_NOTIFY", "0")
             .env("MISE_OFFLINE", "1")
             .env("MISE_YES", "0")
+            .env("MISE_PROMPT", "0")
+            .envs(self.env.iter().copied())
             .stdin(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            for name in ["SystemRoot", "COMSPEC", "PATHEXT"] {
+                if let Some(value) = std::env::var_os(name) {
+                    cmd.env(name, value);
+                }
+            }
+            cmd.env("USERPROFILE", root.join("home"))
+                .env("TEMP", &root)
+                .env("TMP", &root);
+        }
         for name in ["CONFIG", "SYSTEM", "CACHE", "DATA", "STATE"] {
             cmd.env(format!("MISE_{name}_DIR"), root.join(name));
         }
@@ -87,7 +102,7 @@ impl Project {
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -152,7 +167,7 @@ impl Session {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("MCP {method} timed out"))
+        .unwrap_or_else(|_| panic!("MCP {method} {params} timed out"))
     }
 
     async fn read(&mut self, uri: &str) -> Value {
@@ -167,6 +182,12 @@ impl Session {
             .expect("resource contents");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["uri"], uri);
+        let mime = if uri == "mise://usage" {
+            "text/plain"
+        } else {
+            "application/json"
+        };
+        assert_eq!(items[0]["mimeType"], mime, "{uri}");
         items[0]["text"].as_str().expect("text resource").to_owned()
     }
 
@@ -268,34 +289,81 @@ run = "echo root > ran"
         1
     );
     let mut mcp = p.mcp().await;
+    let plan = p.json(&["tasks", "plan", "--json", "//web:build"]).await;
+    assert_eq!(mcp.json("mise://plan?name=%2F%2Fweb%3Abuild").await, plan);
     assert_eq!(mcp.json("mise://task?name=%2F%2Fweb%3Abuild").await, child);
     assert_eq!(mcp.json("mise://task?name=%2F%2F%3Abuild").await, root);
+    for name in ["build", "%3Abuild"] {
+        let uri = format!("mise://task?name={name}");
+        assert_eq!(mcp.read(&uri).await["error"]["code"], -32002, "{uri}");
+    }
     assert!(!web.join("ran").exists() && !p.dir.join("ran").exists());
 }
 
 #[tokio::test]
-async fn task_names_are_exact_and_required_once() {
-    let p = Project::new("[tasks.build]\nalias = ['b']\nrun = 'echo build'");
+async fn task_and_plan_accept_one_exact_catalog_name() {
+    let p = Project::new("[tasks.build]\nalias = ['b']\nrun = 'echo build > ran'");
+    fs::write(p.dir.join("outside.nu"), "print 'outside'").unwrap();
     let mut mcp = p.mcp().await;
+    for resource in ["task", "plan"] {
+        let base = format!("mise://{resource}");
+        for suffix in [
+            "",
+            "?name=",
+            "?name=build&name=build",
+            "?name=build&extra=1",
+            "/path?name=build",
+            "?name=build#fragment",
+        ] {
+            let uri = format!("{base}{suffix}");
+            assert_eq!(
+                mcp.read(&uri).await["error"]["code"],
+                -32602,
+                "expected InvalidParams for {uri}"
+            );
+        }
+        for name in ["b", "b%2A", "missing", ".%2Foutside.nu"] {
+            let uri = format!("{base}?name={name}");
+            assert_eq!(
+                mcp.read(&uri).await["error"]["code"],
+                -32002,
+                "expected ResourceNotFound for {uri}"
+            );
+        }
+    }
+    assert_eq!(
+        mcp.read("mise://task?name=build&args=x").await["error"]["code"],
+        -32602
+    );
     assert_eq!(mcp.json("mise://task?name=build").await["name"], "build");
-    for name in ["b", "b%2A", "missing"] {
-        let reply = mcp.read(&format!("mise://task?name={name}")).await;
-        assert_eq!(
-            reply["error"]["code"], -32002,
-            "expected ResourceNotFound for {name}"
-        );
+    assert!(!p.dir.join("ran").exists());
+}
+
+#[tokio::test]
+async fn file_task_lookup_uses_the_catalog_key_even_when_the_display_name_differs() {
+    let p = Project::new("");
+    let tasks = p.dir.join("mise-tasks");
+    fs::create_dir(&tasks).unwrap();
+    let file = tasks.join("build.nu");
+    fs::write(&file, "#!/usr/bin/env nu\n'ran' | save ran\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    for uri in [
-        "mise://task",
-        "mise://task?name=",
-        "mise://task?name=build&name=build",
-    ] {
-        assert_eq!(
-            mcp.read(uri).await["error"]["code"],
-            -32602,
-            "expected InvalidParams for {uri}"
-        );
+    let mut mcp = p.mcp().await;
+    let catalog = mcp.json("mise://tasks").await;
+    let name = catalog[0]["name"].as_str().unwrap();
+    assert_eq!(name, "build.nu");
+    let info = p.json(&["tasks", "info", "--json", name]).await;
+    let plan = p.json(&["tasks", "plan", "--json", name]).await;
+    assert_eq!(info["name"], "build");
+    assert_eq!(mcp.json(&format!("mise://task?name={name}")).await, info);
+    assert_eq!(mcp.json(&format!("mise://plan?name={name}")).await, plan);
+    for uri in ["mise://task?name=build", "mise://plan?name=build"] {
+        assert_eq!(mcp.read(uri).await["error"]["code"], -32002, "{uri}");
     }
+    assert!(!p.dir.join("ran").exists());
 }
 
 #[tokio::test]
@@ -317,7 +385,7 @@ run = "echo prepare > ran"
     );
     fs::write(p.dir.join("input.txt"), "data").unwrap();
     let expected = p
-        .json(&["tasks", "plan", "--json", "build", "a b", ""])
+        .json(&["tasks", "plan", "--json", "build", "--", "a b", ""])
         .await;
     let call = &expected["tasks"][expected["roots"][0].as_u64().unwrap() as usize];
     assert_eq!(call["args"], json!(["a b", ""]));
@@ -329,6 +397,30 @@ run = "echo prepare > ran"
         .mcp()
         .await
         .json("mise://plan?name=build&args=a%20b&args=")
+        .await;
+    assert_eq!(actual, expected);
+    assert!(!p.dir.join("ran").exists());
+}
+
+#[tokio::test]
+async fn plan_arguments_cannot_start_a_second_task() {
+    let p = Project::new(
+        "[tasks.build]\nrun = 'echo build > ran'\n[tasks.other]\nrun = 'echo other > ran'",
+    );
+    let expected = p
+        .json(&[
+            "tasks", "plan", "--json", "build", "--", ":::", "other", "--flag",
+        ])
+        .await;
+    assert_eq!(expected["roots"], json!([0]));
+    assert_eq!(
+        expected["tasks"][0]["args"],
+        json!([":::", "other", "--flag"])
+    );
+    let actual = p
+        .mcp()
+        .await
+        .json("mise://plan?name=build&args=%3A%3A%3A&args=other&args=--flag")
         .await;
     assert_eq!(actual, expected);
     assert!(!p.dir.join("ran").exists());
@@ -365,7 +457,11 @@ async fn history_exposes_summaries_without_run_arguments() {
     let expected = p.json(&["tasks", "history", "--summary", "--json"]).await;
     assert_eq!(expected.as_array().unwrap().len(), 2);
     assert!(!expected.to_string().contains("private-argument"));
-    assert_eq!(p.mcp().await.json("mise://history").await, expected);
+    let info = p.json(&["tasks", "info", "--json", "build"]).await;
+    assert!(info["history"].is_object());
+    let mut mcp = p.mcp().await;
+    assert_eq!(mcp.json("mise://history").await, expected);
+    assert_eq!(mcp.json("mise://task?name=build").await, info);
 }
 
 #[tokio::test]
@@ -401,36 +497,68 @@ run = "echo watch > ran"
 
 #[tokio::test]
 async fn env_sources_reports_only_winning_paths_and_refreshes_in_a_new_session() {
-    let mut p = Project::new("[env]\nBASE = 'parent'\nSHARED = 'old'\n_.file = '.env'");
+    let mut p = Project::new(
+        r#"[env]
+BASE = "parent"
+SHARED = "old"
+REMOVED = "old"
+LATE = { value = "after-tools", tools = true }
+_.file = ".env"
+"#,
+    );
     fs::write(p.dir.join(".env"), "EXTRA=from-file").unwrap();
     let parent = p.dir.clone();
     p.dir.push("sub");
     fs::create_dir(&p.dir).unwrap();
     let child = p.dir.join("mise.toml");
-    fs::write(&child, "[env]\nSHARED = 'private-value'").unwrap();
+    fs::write(&child, "[env]\nSHARED = 'private-value'\nREMOVED = false").unwrap();
 
     let cli = p.json(&["env", "--json-extended"]).await;
     assert_eq!(cli["SHARED"]["value"], "private-value");
+    assert_eq!(cli["LATE"]["value"], "after-tools");
+    assert!(cli.get("REMOVED").is_none());
     let expected =
         json!({"BASE":parent.join("mise.toml"),"EXTRA":parent.join(".env"),"SHARED":child});
     for (name, path) in expected.as_object().unwrap() {
         assert_eq!(&cli[name]["source"], path);
     }
     assert_eq!(p.mcp().await.json("mise://env-sources").await, expected);
-    fs::write(child, "[env]\nOTHER = 'new'").unwrap();
+    fs::write(&child, "[env]\nOTHER = 'new'").unwrap();
     let fresh = p.mcp().await.json("mise://env-sources").await;
     assert_eq!(fresh["SHARED"], json!(parent.join("mise.toml")));
+    assert_eq!(fresh["OTHER"], json!(child));
+    assert_eq!(fresh["REMOVED"], json!(parent.join("mise.toml")));
 }
 
 #[tokio::test]
-async fn settings_include_provenance_and_follow_cli_visibility() {
-    let p = Project::new("[settings]\njobs = 6\n[settings.status]\nshow_env = true");
+async fn settings_match_the_listing_when_an_environment_override_wins() {
+    let mut p = Project::new("[settings]\njobs = 6\n[settings.status]\nshow_env = true");
+    p.env.push(("MISE_JOBS", "2"));
+    assert_eq!(p.cli(&["settings", "get", "jobs"]).await.trim(), "2");
     let expected = p
         .json(&["settings", "ls", "--all", "--json-extended"])
         .await;
-    assert_eq!(expected["jobs"]["value"], 6);
-    assert_eq!(expected["jobs"]["source"], json!(p.dir.join("mise.toml")));
+    // Let the listing own precedence and provenance, including any future CLI fixes.
     assert_eq!(p.mcp().await.json("mise://settings").await, expected);
+}
+
+#[tokio::test]
+async fn listing_settings_does_not_activate_an_untrusted_project() {
+    let mut p = Project::new(
+        r#"[settings]
+jobs = 6
+[env]
+PROBE = "{{ exec(command='echo ran > ran') }}"
+"#,
+    );
+    p.trusted = false;
+    let expected = p
+        .json(&["settings", "ls", "--all", "--json-extended"])
+        .await;
+    assert!(!p.dir.join("ran").exists());
+    assert_eq!(p.mcp().await.json("mise://settings").await, expected);
+    assert!(!p.dir.join("ran").exists());
+    assert!(p.cli(&["trust", "--show"]).await.contains("untrusted"));
 }
 
 #[tokio::test]
@@ -448,6 +576,23 @@ async fn usage_includes_the_minimum_version_and_completion_metadata() {
 }
 
 #[tokio::test]
+async fn a_plain_task_can_be_inspected_without_granting_trust() {
+    let mut p = Project::new("[tasks.build]\nrun = 'echo build > ran'");
+    p.trusted = false;
+    let info = p.json(&["tasks", "info", "--json", "build"]).await;
+    let plan = p.json(&["tasks", "plan", "--json", "build"]).await;
+    let history = p.json(&["tasks", "history", "--summary", "--json"]).await;
+    assert_eq!(history, json!([]));
+    assert!(p.cli(&["trust", "--show"]).await.contains("untrusted"));
+    let mut mcp = p.mcp().await;
+    assert_eq!(mcp.json("mise://task?name=build").await, info);
+    assert_eq!(mcp.json("mise://plan?name=build").await, plan);
+    assert_eq!(mcp.json("mise://history").await, history);
+    assert!(!p.dir.join("ran").exists());
+    assert!(p.cli(&["trust", "--show"]).await.contains("untrusted"));
+}
+
+#[tokio::test]
 async fn untrusted_project_cannot_run_templates_during_inspection() {
     let mut p = Project::new(
         r#"
@@ -458,23 +603,46 @@ run = "echo build > ran"
 "#,
     );
     p.trusted = false;
-    let mut mcp = p.mcp().await;
-    for uri in [
-        "mise://env",
-        "mise://task?name=build",
-        "mise://plan?name=build",
-        "mise://env-sources",
-        "mise://watch",
-        "mise://history",
-    ] {
-        let reply = mcp.read(uri).await;
-        assert!(
-            reply["error"]["message"]
-                .as_str()
-                .is_some_and(|s| s.contains("trust")),
-            "{uri}: {reply}"
-        );
-        assert!(!p.dir.join("ran").exists());
+    for yes in ["0", "1"] {
+        p.env = vec![("MISE_YES", yes)];
+        let mut mcp = p.mcp().await;
+        for uri in [
+            "mise://task?name=build",
+            "mise://plan?name=build",
+            "mise://env-sources",
+            "mise://watch",
+            "mise://history",
+        ] {
+            let reply = mcp.read(uri).await;
+            assert!(
+                !p.dir.join("ran").exists(),
+                "{uri} evaluated an untrusted template"
+            );
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("trust")),
+                "MISE_YES={yes}, {uri}: {reply}"
+            );
+        }
+        p.env.clear();
+        assert!(p.cli(&["trust", "--show"]).await.contains("untrusted"));
     }
+}
+
+#[tokio::test]
+async fn safe_mode_ignores_project_environment() {
+    let mut p = Project::new(
+        r#"[env]
+PROBE = "{{ exec(command='echo ran > ran') }}"
+"#,
+    );
+    p.trusted = false;
+    p.env.push(("MISE_SAFE", "1"));
+    let mut mcp = p.mcp().await;
+    assert!(mcp.json("mise://env").await.get("PROBE").is_none());
+    assert_eq!(mcp.json("mise://env-sources").await, json!({}));
+    assert!(!p.dir.join("ran").exists());
+    p.env.clear();
     assert!(p.cli(&["trust", "--show"]).await.contains("untrusted"));
 }
