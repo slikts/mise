@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Project participation is an explicit choice of task tags. These tag names are
-# chosen by this workspace. The ordinary task wildcard must keep its usual meaning.
+# A workspace opts in by naming its aggregate. Only its direct matches are
+# projects. Wildcard prerequisites still run every match in normal execution.
 require_cmd git
 require_cmd jq
 git init -q
@@ -22,16 +22,25 @@ run = 'echo "$MISE_TASK_NAME" >>"$OBSERVED"'
 depends = [{ task = "//...:*", tag = ["component", "part"] }]
 TOML
 cat >editor/mise.toml <<'TOML'
+[tasks.check]
+run = 'echo "$MISE_TASK_NAME" >>"$OBSERVED"'
+
 [tasks.editor]
 extends = "component"
 description = "Own shared settings"
 TOML
 cat >extensions/mise.toml <<'TOML'
+[tasks.check]
+run = 'echo "$MISE_TASK_NAME" >>"$OBSERVED"'
+
 [tasks.extensions]
 extends = "part"
 description = "Install extensions"
 TOML
 cat >other/mise.toml <<'TOML'
+[tasks.check]
+run = 'echo "$MISE_TASK_NAME" >>"$OBSERVED"'
+
 [tasks.other]
 extends = "component"
 description = "Own independent settings"
@@ -45,8 +54,10 @@ git commit -qm base
 echo new >editor/settings
 git commit -qam 'edit settings'
 
-# Stock fallback. Check every participant. The ordinary editor is not a participant.
 export OBSERVED="$TMPDIR/observed"
+fixed=(--affected --affected-committed --affected-base HEAD~1 --affected-head HEAD)
+
+# The stock aggregate excludes the unrelated editor. The wildcard includes it.
 mise run units
 assert "sort '$OBSERVED'" $'//editor:editor\n//extensions:extensions\n//other:other'
 rm "$OBSERVED"
@@ -54,41 +65,84 @@ mise run '//...:editor'
 assert "sort '$OBSERVED'" $'//editor:editor\nordinary'
 rm "$OBSERVED"
 
-# Hold the compared range fixed. Only the live dependency declaration changes.
-# A cached registration or counting an uncommitted file as an input fails this check.
-scope=(--project-tag component --project-tag part)
-affected() {
-  mise run --affected --affected-json --affected-committed \
-    --affected-base HEAD~1 --affected-head HEAD "${scope[@]}" \
-    --tag component --tag part '//...:*'
-}
-affected >"$TMPDIR/before"
-assert_json "jq '[.projects[].id]' '$TMPDIR/before'" '["task:editor"]'
+# The wildcard prerequisite also runs the ordinary namesake. The independent
+# checks have no prerequisites. Stock Mise must still execute all three.
 echo 'depends = ["//...:editor"]' >>extensions/mise.toml
-affected >"$TMPDIR/after"
-assert_json "jq '[.projects[].id] | sort' '$TMPDIR/after'" '["task:editor","task:extensions"]'
-assert_succeed "jq -e '.projects[] | select(.id==\"task:extensions\") | any(.reasons[]; .type==\"dependent\" and .dependency==\"task:editor\")' '$TMPDIR/after'"
-mise tasks graph --json "${scope[@]}" >"$TMPDIR/graph"
-assert_succeed "jq -e '.projects[] | select(.id==\"task:extensions\") |
-  .dependencies == [\"task:editor\"] and
-  .provenance.provider == \"task\" and
-  (.dependency_provenance[\"task:editor\"].source | endswith(\"extensions/mise.toml\"))' '$TMPDIR/graph'"
+mise run //extensions:extensions
+assert "sort '$OBSERVED'" $'//editor:editor\n//extensions:extensions\nordinary'
+rm "$OBSERVED"
+mise run units
+assert "sort '$OBSERVED'" $'//editor:editor\n//extensions:extensions\n//other:other\nordinary'
+rm "$OBSERVED"
+
+mise run "${fixed[@]}" --affected-json check >"$TMPDIR/stock"
 assert "test ! -e '$OBSERVED'"
-
-# Reverting just the edge must also remove the dependent on the very next query.
+assert_json "jq '[.tasks[].name] | sort' '$TMPDIR/stock'" \
+  '["//editor:check","//extensions:check","//other:check"]'
+mise run "${fixed[@]}" check
+assert "sort '$OBSERVED'" $'//editor:check\n//extensions:check\n//other:check'
+rm "$OBSERVED"
 git restore extensions/mise.toml
-affected >"$TMPDIR/reverted"
-assert_json "jq '[.projects[].id]' '$TMPDIR/reverted'" '["task:editor"]'
-echo 'depends = ["//...:editor"]' >>extensions/mise.toml
 
-# Strict resolution applies only when projecting identities. An ordinary namesake
-# cannot fill the missing slot. Two participating namesakes are ambiguous.
+# The proposed selector reuses the aggregate above. Keep the Git range fixed.
+# The first query after each edit must select the same checks as a real run.
+scope=(--projects-from units)
+verify_selection() {
+  local plan="$TMPDIR/selection"
+  mise run "${fixed[@]}" --affected-json "${scope[@]}" check >"$plan"
+  assert "test ! -e '$OBSERVED'"
+  assert_json "jq '[.projects[].id] | sort' '$plan'" "$1"
+  assert "jq -r '.tasks[].name' '$plan' | sort" "$2"
+  assert_succeed "jq -e '.projects[] | select(.id==\"task:editor\") |
+    any(.reasons[]; .type==\"changed-path\" and .path==\"editor/settings\")' '$plan'"
+  mise run "${fixed[@]}" "${scope[@]}" check
+  assert "sort '$OBSERVED'" "$2"
+  rm "$OBSERVED"
+}
+
+verify_selection '["task:editor"]' '//editor:check'
+echo 'depends = ["//...:editor"]' >>extensions/mise.toml
+verify_selection '["task:editor","task:extensions"]' $'//editor:check\n//extensions:check'
+assert_succeed "jq -e '.projects[] | select(.id==\"task:extensions\") |
+  any(.reasons[]; .type==\"dependent\" and .dependency==\"task:editor\")' '$TMPDIR/selection'"
+
+mise tasks graph --json "${scope[@]}" >"$TMPDIR/graph"
+assert "test ! -e '$OBSERVED'"
+assert_json "jq '[.projects[] | {id, root, dependencies}] | sort_by(.id)' '$TMPDIR/graph'" '[
+  {"id": "task:editor", "root": "editor", "dependencies": []},
+  {"id": "task:extensions", "root": "extensions", "dependencies": ["task:editor"]},
+  {"id": "task:other", "root": "other", "dependencies": []}
+]'
+assert_succeed "jq -e '
+  all(.projects[]; .provenance.provider == \"task\" and
+    ((.root + \"/mise.toml\") as \$suffix | .provenance.source | endswith(\$suffix))) and
+  (.projects[] | select(.id==\"task:extensions\") |
+    .dependency_provenance[\"task:editor\"].source | endswith(\"extensions/mise.toml\"))
+' '$TMPDIR/graph'"
+
+git restore extensions/mise.toml
+verify_selection '["task:editor"]' '//editor:check'
+
+# Missing and ambiguous participants fail before any task runs. Ordinary
+# execution must keep its wildcard behavior in both cases.
+invalid_reference() {
+  assert_fail "mise tasks graph ${scope[*]}" "$1"
+  assert_fail "mise run ${fixed[*]} ${scope[*]} check" "$1"
+  assert "test ! -e '$OBSERVED'"
+}
+echo 'depends = ["//...:editor"]' >>extensions/mise.toml
 mv editor/mise.toml editor/held
-assert_fail "mise tasks graph --project-tag component --project-tag part" "no project matches //...:editor"
+invalid_reference "no project matches //...:editor"
+mise run //extensions:extensions
+assert "sort '$OBSERVED'" $'//extensions:extensions\nordinary'
+rm "$OBSERVED"
+
 mv editor/held editor/mise.toml
 mkdir second
 cp editor/mise.toml second/mise.toml
-assert_fail "mise tasks graph --project-tag component --project-tag part" "ambiguous project"
-assert "test ! -e '$OBSERVED'"
+invalid_reference "ambiguous project"
 mise run '//...:editor'
 assert "sort '$OBSERVED'" $'//editor:editor\n//second:editor\nordinary'
+rm "$OBSERVED"
+mise run //extensions:extensions
+assert "sort '$OBSERVED'" $'//editor:editor\n//extensions:extensions\n//second:editor\nordinary'
