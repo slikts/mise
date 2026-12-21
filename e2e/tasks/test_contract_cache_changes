@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# An explanation compares to the last success, even after another dry run or a failure.
+# An explanation compares to the last success for the same invocation, even after
+# dry runs, failures, or interleaved runs with different arguments.
 require_cmd jq
 mkdir src
 echo a >src/a
@@ -11,21 +12,23 @@ cat >mise.toml <<'TOML'
 task.source_freshness_hash_contents = true
 
 [tasks.build]
+usage = 'arg "<target>"'
 sources = ["src/*"]
 outputs = ["result"]
 cache = { enabled = true, env = ["MODE"] }
-run = 'test ! -f fail && cat src/* >result'
+run = 'test ! -f fail && { echo "$usage_target"; cat src/*; } >result'
 TOML
 
 explain() {
-  mise run --task-cache local-only --dry-run --task-cache-explain-json build
+  mise run --task-cache local-only --dry-run --task-cache-explain-json build "$1"
 }
 
 export MODE=private-one
-explain >cold.json
+explain alpha >cold.json
 assert "test ! -e result"
-mise run --task-cache local-only build
-explain >clean.json
+mise run --task-cache local-only build alpha
+assert "head -n 1 result" alpha
+explain alpha >clean.json
 assert "jq -r .task clean.json" build
 assert_succeed "jq -e -s '.[0].cache_key == .[1].cache_key' cold.json clean.json"
 
@@ -36,28 +39,66 @@ echo B >src/b
 rm src/c
 echo d >src/new
 touch src/untouched
-explain >before.json
+explain alpha >before.json
 assert_succeed "jq -e -s '.[0].cache_key != .[1].cache_key' clean.json before.json"
 touch fail
-assert_fail "mise run --task-cache local-only build"
+assert_fail "mise run --task-cache local-only build alpha"
 rm fail
-explain >after.json
+explain alpha >after.json
 assert_succeed "jq -e -s '.[0].cache_key == .[1].cache_key' before.json after.json"
+
+# Establish A's new baseline. Only B runs after the next edit.
+mise run --task-cache local-only build alpha
+assert "cat result" $'alpha\nA\nB\nd\nstable'
+explain alpha >settled-a.json
+echo A2 >src/a
+explain beta >cold-b.json
+assert_succeed "jq -e -s '.[0].cache_key != .[1].cache_key' settled-a.json cold-b.json"
+mise run --task-cache local-only build beta
+assert "head -n 1 result" beta
+explain beta >clean-b.json
+assert_succeed "jq -e -s '.[0].cache_key == .[1].cache_key' cold-b.json clean-b.json"
+explain alpha >interleaved-a.json
+assert_succeed "jq -e -s '.[0].cache_key != .[1].cache_key' clean-b.json interleaved-a.json"
+assert_succeed "jq -e -s '.[0].cache_key != .[1].cache_key' settled-a.json interleaved-a.json"
+
+# Remove the output, restore it, then vary only MODE.
+rm result
+explain beta >missing-out.json
+assert_succeed "jq -e -s '.[0].cache_key == .[1].cache_key' clean-b.json missing-out.json"
+mise run --task-cache local-only build beta
+assert "head -n 1 result" beta
+MODE=private-two explain beta >env-only.json
+assert_succeed "jq -e -s '.[0].cache_key != .[1].cache_key' clean-b.json env-only.json"
+assert_not_contains "cat env-only.json" private-
 
 # Null is unavailable. An empty set means a comparison actually ran.
 assert_succeed "jq -e 'has(\"changes\") and .changes == null' cold.json"
+assert_succeed "jq -e 'has(\"changes\") and .changes == null' cold-b.json"
 empty_delta='{"added":[],"modified":[],"removed":[]}'
-assert_json "jq '.changes.sources | {added,modified,removed}' clean.json" "$empty_delta"
+for file in clean settled-a clean-b; do
+  assert_json "jq '.changes.sources | {added,modified,removed}' $file.json" "$empty_delta"
+  assert_json "jq .changes.outputs.missing $file.json" '[]'
+  assert_json "jq .changes.environment $file.json" '[]'
+done
 for file in before after; do
   assert_json "jq '.changes.sources | {added,modified:(.modified | sort),removed}' $file.json" \
     '{"added":["src/new"],"modified":["src/a","src/b"],"removed":["src/c"]}'
+  assert_json "jq .changes.outputs.missing $file.json" '[]'
+  assert_json "jq .changes.environment $file.json" '[]'
 done
 
-mise run --task-cache local-only build
-rm result
-export MODE=private-two
-explain >repair.json
-assert_json "jq '.changes.sources | {added,modified,removed}' repair.json" "$empty_delta"
-assert_json "jq .changes.outputs.missing repair.json" '["result"]'
-assert_json "jq .changes.environment repair.json" '["MODE"]'
-assert_not_contains "cat repair.json" private-
+# B's success must leave A's baseline intact.
+assert_json "jq '.changes.sources | {added,modified,removed}' interleaved-a.json" \
+  '{"added":[],"modified":["src/a"],"removed":[]}'
+assert_json "jq .changes.outputs.missing interleaved-a.json" '[]'
+assert_json "jq .changes.environment interleaved-a.json" '[]'
+
+# Neither change should be reported as a source edit.
+assert_json "jq '.changes.sources | {added,modified,removed}' missing-out.json" "$empty_delta"
+assert_json "jq .changes.outputs.missing missing-out.json" '["result"]'
+assert_json "jq .changes.environment missing-out.json" '[]'
+
+assert_json "jq '.changes.sources | {added,modified,removed}' env-only.json" "$empty_delta"
+assert_json "jq .changes.outputs.missing env-only.json" '[]'
+assert_json "jq .changes.environment env-only.json" '["MODE"]'
