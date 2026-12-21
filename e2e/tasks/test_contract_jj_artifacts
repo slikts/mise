@@ -4,6 +4,7 @@ require_cmd jj
 require_cmd jq
 export JJ_USER="Mise E2E" JJ_EMAIL="test@example.com"
 jj git init --no-colocate .
+assert "test ! -e .git"
 printf '/dist/\n/runs\n' >.gitignore
 cat >mise.toml <<'TOML'
 [tasks.build]
@@ -33,9 +34,11 @@ export MISE_TASK_CACHE_DIR="$TMPDIR/stock"
 build
 rm -r dist
 build
-assert "cat runs" ran
+assert "wc -l <runs | tr -d ' '" 1
 assert "cat dist/current" control
 assert "test -x dist/tool && test -L dist/current"
+explain >"$TMPDIR/stock.json"
+assert_succeed "jq -e '.cache_key | type == \"string\" and length > 0' '$TMPDIR/stock.json'"
 
 # Proposed store selection and inspection. The revision is an ordinary JJ tree.
 export MISE_TASK_CACHE_STORE=jj
@@ -44,12 +47,13 @@ echo one >input
 source_commit=$(jj log -r @ --no-graph -T commit_id)
 change=$(jj log -r @ --no-graph -T change_id)
 build
+assert "wc -l <runs | tr -d ' '" 2
 assert "cat dist/current" one
 explain >"$TMPDIR/entry"
 assert "jq -r .store.kind '$TMPDIR/entry'" jj
 assert "jq -r .store.source_commit '$TMPDIR/entry'" "$source_commit"
 assert "jq -r .store.source_change '$TMPDIR/entry'" "$change"
-revision=$(jq -er '.store.revision' "$TMPDIR/entry")
+revision=$(jq -er '.store.revision | strings | select(length > 0)' "$TMPDIR/entry")
 assert "jj file show -r '$revision' dist/tool" one
 assert "jj file list -r '$revision' | sort" $'dist/current\ndist/tool'
 assert "jj log -r @ --no-graph -T commit_id" "$source_commit"
@@ -61,22 +65,64 @@ export MISE_TASK_CACHE_DIR="$TMPDIR/cold" MISE_CACHE_DIR="$TMPDIR/cold-state"
 rm dist/tool dist/current
 echo stale >dist/extra
 build
-assert "cat runs" $'ran\nran'
+assert "wc -l <runs | tr -d ' '" 2
 assert "cat dist/current" one
 assert "test -x dist/tool && test -L dist/current && test ! -e dist/extra"
 assert "jj log -r @ --no-graph -T commit_id" "$source_commit"
 
 # Same change, different contents. The earlier tree stays readable.
 echo two >input
+second_commit=$(jj log -r @ --no-graph -T commit_id)
 assert "jj log -r @ --no-graph -T change_id" "$change"
+assert "test '$second_commit' != '$source_commit'"
 build
+assert "wc -l <runs | tr -d ' '" 3
 assert "cat dist/current" two
 explain >"$TMPDIR/second"
-assert_succeed "jq -es '.[0].cache_key != .[1].cache_key and .[0].store.revision != .[1].store.revision' '$TMPDIR/entry' '$TMPDIR/second'"
+assert "jq -r .store.source_commit '$TMPDIR/second'" "$second_commit"
+assert "jq -r .store.source_change '$TMPDIR/second'" "$change"
+assert_succeed "jq -es '
+  all(.[]; (.cache_key | type == \"string\" and length > 0) and
+    (.store | type == \"object\" and .kind == \"jj\" and
+      (.revision | type == \"string\" and length > 0))) and
+  .[0].cache_key != .[1].cache_key and
+  .[0].store.revision != .[1].store.revision
+' '$TMPDIR/entry' '$TMPDIR/second'"
 assert "jj file show -r '$revision' dist/tool" one
 
+# Restoring input one under a new commit with an unrelated tracked edit reuses the action key.
+jj new
+echo one >input
+echo note >unrelated
+third_commit=$(jj log -r @ --no-graph -T commit_id)
+assert "test '$third_commit' != '$source_commit' && test '$third_commit' != '$second_commit'"
+assert "jj file show -r '$third_commit' unrelated" note
+export MISE_TASK_CACHE_DIR="$TMPDIR/reuse" MISE_CACHE_DIR="$TMPDIR/reuse-state"
+rm -r dist
+build
+assert "wc -l <runs | tr -d ' '" 3
+assert "cat dist/current" one
+assert "test -x dist/tool && test -L dist/current"
+assert "jj log -r @ --no-graph -T commit_id" "$third_commit"
+assert_not_contains "jj file list -r @" dist/tool
+explain >"$TMPDIR/reused"
+# A hit retains the original producer and its artifact, even under a different change.
+assert_succeed "jq -es '
+  map([.cache_key, .store.kind, .store.revision, .store.source_commit, .store.source_change])
+  | length == 2 and .[0] == .[1]
+' '$TMPDIR/entry' '$TMPDIR/reused'"
+
+# Failed actions must not publish or hit the cache on retry.
 echo fail >input
 jj log -r @ --no-graph -T commit_id >/dev/null
 assert_fail "mise run --task-cache local-only build"
+assert "wc -l <runs | tr -d ' '" 4
 explain >"$TMPDIR/failed"
-assert_succeed "jq -e '.store.kind == \"jj\" and .store.revision == null' '$TMPDIR/failed'"
+assert_fail "mise run --task-cache local-only build"
+assert "wc -l <runs | tr -d ' '" 5
+explain >"$TMPDIR/failed_retry"
+assert_succeed "jq -es '
+  length == 2 and all(.[]; (.cache_key | type == \"string\" and length > 0) and
+    (.store | type == \"object\" and .kind == \"jj\" and has(\"revision\") and .revision == null)) and
+  .[0].cache_key == .[1].cache_key
+' '$TMPDIR/failed' '$TMPDIR/failed_retry'"
