@@ -27,6 +27,25 @@ See <https://mise.jdx.dev/tasks/architecture.html#plan-a-run>
 - **`-J --json`** — Output the plan as JSON
 - **`-h --help`** — Print help
 
+## Output Formats
+
+- **`human`** (default) — Human-readable task plan
+
+  **Framing:** `text`
+- **`json`** — Structured task plan
+
+  **Framing:** `json`; **Select:** `--json`
+
+  **Media type:** `application/json`
+
+  <details><summary>Schema</summary>
+
+  ```json
+  {"type":"object"}
+  ```
+
+  </details>
+
 ## Examples
 
 Show the tasks "build" would run, with their sources and outputs

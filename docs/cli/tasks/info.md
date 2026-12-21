@@ -20,6 +20,25 @@ Prints the task's description, source file, dependencies, sources, outputs, run 
 - **`-J --json`** — Output in JSON format
 - **`-h --help`** — Print help
 
+## Output Formats
+
+- **`human`** (default) — Human-readable task definition
+
+  **Framing:** `text`
+- **`json`** — Full structured task definition
+
+  **Framing:** `json`; **Select:** `--json`
+
+  **Media type:** `application/json`
+
+  <details><summary>Schema</summary>
+
+  ```json
+  {"type":"object"}
+  ```
+
+  </details>
+
 ## Examples
 
 Show the test task and the file that defines it
