@@ -183,6 +183,14 @@ pub(crate) struct Run {
     #[usage(long, requires = "affected")]
     pub affected_untracked: bool,
 
+    /// Derive workspace projects from the direct participants of a task aggregate
+    ///
+    /// Uses the direct `depends` participants of TASK as workspace projects
+    /// (`task:<name>`) and resolves each participant's `depends` as project
+    /// dependency edges before selecting affected projects and tasks.
+    #[usage(long, requires = "affected", value_name = "TASK")]
+    pub projects_from: Option<String>,
+
     /// Run the tasks at another git revision, in a temporary worktree
     ///
     /// Checks REV out into a detached `git worktree` under mise's state
@@ -806,6 +814,7 @@ async fn get_affected_task_list(
     args: &[String],
     only: bool,
     revisions: crate::task::workspace::git::WorkspaceGitRevisions,
+    projects_from: Option<&str>,
     report: AffectedReport<'_>,
     tags: TagSelection<'_>,
 ) -> Result<Vec<Task>> {
@@ -816,10 +825,15 @@ async fn get_affected_task_list(
     } = report;
     let json = json.then_some(args_last);
     let Some(workspace_root) = config.monorepo_root() else {
+        if projects_from.is_some() {
+            bail!("--projects-from requires a monorepo root (monorepo_root = true)");
+        }
         return get_source_affected_task_list(config, args, only, revisions, explain, json, tags)
             .await;
     };
-    let graph = config.workspace_project_graph()?;
+    let graph = config
+        .workspace_project_graph_with_projects_from(projects_from)
+        .await?;
     let changes = revisions.changed_paths(&workspace_root)?;
     let global_inputs = config.monorepo_global_task_inputs().await?;
     let ignore = crate::task::workspace::AffectedIgnore::new(
@@ -1667,6 +1681,7 @@ impl Run {
                 &args,
                 self.skip_deps,
                 self.affected_revisions(),
+                self.projects_from.as_deref(),
                 AffectedReport {
                     explain: self.affected_explain,
                     json: self.affected_json,

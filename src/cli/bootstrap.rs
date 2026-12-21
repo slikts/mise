@@ -1754,6 +1754,7 @@ impl Bootstrap {
             affected_committed: false,
             affected_uncommitted: false,
             affected_untracked: false,
+            projects_from: None,
             tag: vec![],
             cd: None,
             continue_on_error: false,

@@ -20,6 +20,7 @@ pub mod git;
 pub mod go;
 pub mod gradle;
 pub mod node;
+pub mod task;
 mod toml_lockfile;
 pub mod uv;
 

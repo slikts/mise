@@ -35,6 +35,10 @@ pub(super) struct TasksGraph {
     /// Do not print table headers
     #[usage(long, alias = "no-headers", verbatim_doc_comment)]
     no_header: bool,
+
+    /// Derive workspace projects from the direct participants of a task aggregate
+    #[usage(long, value_name = "TASK")]
+    projects_from: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -45,7 +49,9 @@ struct ProjectGraphOutput<'a> {
 impl TasksGraph {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let graph = config.workspace_project_graph()?;
+        let graph = config
+            .workspace_project_graph_with_projects_from(self.projects_from.as_deref())
+            .await?;
 
         if self.json {
             self.display_json(&graph)

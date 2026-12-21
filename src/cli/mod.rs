@@ -1506,6 +1506,7 @@ impl Cli {
                         affected_committed: false,
                         affected_uncommitted: false,
                         affected_untracked: false,
+                        projects_from: None,
                         tag: vec![],
                         cd: self.cd,
                         continue_on_error: self.continue_on_error,

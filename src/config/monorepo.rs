@@ -138,6 +138,30 @@ impl Config {
         Ok(graph)
     }
 
+    /// Discovers the workspace project graph, optionally adding task-derived
+    /// projects from the direct participants of `projects_from`.
+    pub async fn workspace_project_graph_with_projects_from(
+        self: &Arc<Self>,
+        projects_from: Option<&str>,
+    ) -> Result<Arc<crate::task::workspace::WorkspaceProjectGraph>> {
+        let Some(selector) = projects_from else {
+            return self.workspace_project_graph();
+        };
+        let monorepo_config = find_monorepo_config(&self.config_files)
+            .ok_or_else(|| eyre!("no config file in scope sets monorepo_root = true"))?;
+        let task_provider =
+            crate::task::workspace::task::TaskWorkspaceProvider::from_config(self, selector)
+                .await?;
+        let graph = discover_workspace_project_graph_for_root(
+            &monorepo_config.root,
+            monorepo_config.monorepo.config_roots.as_deref(),
+            &monorepo_config.monorepo.projects,
+            &[&task_provider],
+            false,
+        )?;
+        Ok(Arc::new(graph))
+    }
+
     /// `[monorepo].affected_ignore` of the active monorepo root: changed paths that
     /// select no project for `mise run --affected`.
     pub fn monorepo_affected_ignore(&self) -> Vec<String> {
@@ -754,18 +778,32 @@ pub(super) fn discover_workspace_project_graph(
 ) -> Result<crate::task::workspace::WorkspaceProjectGraph> {
     let monorepo_config = find_monorepo_config(config_files)
         .ok_or_else(|| eyre!("no config file in scope sets monorepo_root = true"))?;
-    let monorepo_root = monorepo_config.root;
-    let overrides = monorepo_config.monorepo.projects;
+    discover_workspace_project_graph_for_root(
+        &monorepo_config.root,
+        monorepo_config.monorepo.config_roots.as_deref(),
+        &monorepo_config.monorepo.projects,
+        &[],
+        true,
+    )
+}
+
+fn discover_workspace_project_graph_for_root(
+    monorepo_root: &Path,
+    config_roots: Option<&[String]>,
+    overrides: &BTreeMap<String, crate::task::workspace::WorkspaceProjectOverride>,
+    extra_providers: &[&dyn crate::task::workspace::WorkspaceProvider],
+    lenient: bool,
+) -> Result<crate::task::workspace::WorkspaceProjectGraph> {
     let cargo = crate::task::workspace::cargo::CargoWorkspaceProvider;
     let go = crate::task::workspace::go::GoWorkspaceProvider;
     let gradle = crate::task::workspace::gradle::GradleWorkspaceProvider;
     let node = if Settings::get().task.auto_infer.contains("node") {
         // A repository can want its package scripts as tasks without declaring a
         // Node workspace, so its config roots stand in for the member list.
-        let dirs = match &monorepo_config.monorepo.config_roots {
-            Some(patterns) => expand_config_root_dirs(&monorepo_root, patterns, None)?
+        let dirs = match config_roots {
+            Some(patterns) => expand_config_root_dirs(monorepo_root, patterns, None)?
                 .iter()
-                .filter_map(|dir| dir.strip_prefix(&monorepo_root).ok())
+                .filter_map(|dir| dir.strip_prefix(monorepo_root).ok())
                 .map(Path::to_path_buf)
                 .collect(),
             None => Vec::new(),
@@ -775,12 +813,23 @@ pub(super) fn discover_workspace_project_graph(
         crate::task::workspace::node::NodeWorkspaceProvider::default()
     };
     let uv = crate::task::workspace::uv::UvWorkspaceProvider;
+    let mut providers: Vec<&dyn crate::task::workspace::WorkspaceProvider> =
+        vec![&cargo, &go, &gradle, &node, &uv];
+    providers.extend_from_slice(extra_providers);
 
-    crate::task::workspace::WorkspaceProjectGraph::discover_all_with_overrides_lenient(
-        &[&cargo, &go, &gradle, &node, &uv],
-        &monorepo_root,
-        &overrides,
-    )
+    if lenient {
+        crate::task::workspace::WorkspaceProjectGraph::discover_all_with_overrides_lenient(
+            &providers,
+            monorepo_root,
+            overrides,
+        )
+    } else {
+        crate::task::workspace::WorkspaceProjectGraph::discover_all_with_overrides(
+            &providers,
+            monorepo_root,
+            overrides,
+        )
+    }
 }
 
 pub(super) fn find_monorepo_config(config_files: &ConfigMap) -> Option<ResolvedMonorepoConfig> {

@@ -162,11 +162,11 @@ pub fn resolve_task_pattern(pattern: &str, parent_task: Option<&Task>) -> String
     pattern.to_string()
 }
 
-pub(super) fn match_tasks_with_context(
-    tasks: &BTreeMap<String, &Task>,
+pub(crate) fn match_task_refs_with_context<'a>(
+    tasks: &BTreeMap<String, &'a Task>,
     td: &TaskDep,
     parent_task: Option<&Task>,
-) -> Result<Vec<Task>> {
+) -> Result<Vec<&'a Task>> {
     // A dependency that names only tags selects from every task, like `mise run --tag`. It reads
     // the task map directly: an alias is not a pattern, so no lookup may answer for `**`.
     let tag_only = td.task.is_empty() && !td.tags.is_empty();
@@ -175,7 +175,7 @@ pub(super) fn match_tasks_with_context(
     } else {
         resolve_task_pattern(&td.task, parent_task)
     };
-    let mut candidates: Vec<&Task> = if tag_only {
+    let mut candidates: Vec<&'a Task> = if tag_only {
         tasks.values().copied().unique().collect()
     } else {
         tasks
@@ -194,7 +194,7 @@ pub(super) fn match_tasks_with_context(
     {
         // Match only unscoped tasks: `get_matching` retries a grouped name with `//` prepended
         // when the map has monorepo keys, which would run another project's task.
-        let unscoped: BTreeMap<String, &Task> = tasks
+        let unscoped: BTreeMap<String, &'a Task> = tasks
             .iter()
             .filter(|(k, t)| {
                 // A scoped task is also keyed by its unscoped aliases, so check its name too.
@@ -211,9 +211,25 @@ pub(super) fn match_tasks_with_context(
             .copied()
             .collect();
     }
-    let matches = candidates
+    Ok(candidates
         .into_iter()
         .filter(|t| td.tags.is_empty() || t.has_any_tag(&td.tags))
+        .collect())
+}
+
+pub(super) fn match_tasks_with_context(
+    tasks: &BTreeMap<String, &Task>,
+    td: &TaskDep,
+    parent_task: Option<&Task>,
+) -> Result<Vec<Task>> {
+    let tag_only = td.task.is_empty() && !td.tags.is_empty();
+    let resolved_pattern = if tag_only {
+        String::new()
+    } else {
+        resolve_task_pattern(&td.task, parent_task)
+    };
+    let matches = match_task_refs_with_context(tasks, td, parent_task)?
+        .into_iter()
         .map(|t| {
             let mut t = t.clone();
             t.args = td.args.clone();

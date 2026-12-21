@@ -7001,6 +7001,14 @@ Count untracked files that Git does not ignore
 Combines with the other source flags. Alone, ignores committed changes. Needs the head revision to be the current checkout. Also set by `MISE_AFFECTED_UNTRACKED`.
 """#
     }
+    flag --projects-from help="Derive workspace projects from the direct participants of a task aggregate" requires=--affected {
+        long_help #"""
+Derive workspace projects from the direct participants of a task aggregate
+
+Uses the direct `depends` participants of TASK as workspace projects (`task:<name>`) and resolves each participant's `depends` as project dependency edges before selecting affected projects and tasks.
+"""#
+        arg <TASK>
+    }
     flag --at help="Run the tasks at another git revision, in a temporary worktree" {
         long_help #"""
 Run the tasks at another git revision, in a temporary worktree
@@ -8428,6 +8436,9 @@ See https://mise.jdx.dev/tasks/workspace-graph.html
         flag --no-header help="Do not print table headers" {
             alias "--no-headers" hide=#true
         }
+        flag --projects-from help="Derive workspace projects from the direct participants of a task aggregate" {
+            arg <TASK>
+        }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise tasks graph" help="List projects and their dependencies"
         example "mise tasks graph --json" help="Print the project graph as JSON"
@@ -8633,6 +8644,14 @@ Count untracked files that Git does not ignore
 
 Combines with the other source flags. Alone, ignores committed changes. Needs the head revision to be the current checkout. Also set by `MISE_AFFECTED_UNTRACKED`.
 """#
+        }
+        flag --projects-from help="Derive workspace projects from the direct participants of a task aggregate" requires=--affected {
+            long_help #"""
+Derive workspace projects from the direct participants of a task aggregate
+
+Uses the direct `depends` participants of TASK as workspace projects (`task:<name>`) and resolves each participant's `depends` as project dependency edges before selecting affected projects and tasks.
+"""#
+            arg <TASK>
         }
         flag --at help="Run the tasks at another git revision, in a temporary worktree" {
             long_help #"""

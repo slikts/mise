@@ -49,6 +49,9 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--affected-untracked`** — Count untracked files that Git does not ignore
 
   Combines with the other source flags. Alone, ignores committed changes. Needs the head revision to be the current checkout. Also set by `MISE_AFFECTED_UNTRACKED`.
+- **`--projects-from <TASK>`** — Derive workspace projects from the direct participants of a task aggregate
+
+  Uses the direct `depends` participants of TASK as workspace projects (`task:<name>`) and resolves each participant's `depends` as project dependency edges before selecting affected projects and tasks.
 - **`--at <REV>`** — Run the tasks at another git revision, in a temporary worktree
 
   Checks REV out into a detached `git worktree` under mise's state directory and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.

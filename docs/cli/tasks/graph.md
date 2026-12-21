@@ -19,6 +19,7 @@ See <https://mise.jdx.dev/tasks/workspace-graph.html>
 - **`-J --json`** — Output the project graph as JSON
 - **`--explain`** — Show which provider and workspace file each project, dependency, and task field came from
 - **`--no-header`** — Do not print table headers
+- **`--projects-from <TASK>`** — Derive workspace projects from the direct participants of a task aggregate
 - **`-h --help`** — Print help
 
 ## Examples
