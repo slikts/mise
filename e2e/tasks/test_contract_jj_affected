@@ -39,17 +39,26 @@ jj new "$left" "$right"
 assert_empty "jj diff --summary"
 assert_contains "jj diff --from $left --to @ --summary" other/right
 assert_contains "jj diff --from $right --to @ --summary" app/left
+assert_contains "jj diff --from $base --to $right --summary" other/right
 assert "mise tasks plan --json '//...:check' | jq '.tasks | length'" 3
+
+# Query the clean merge before editing. Comparing against either parent alone leaks app/left or other/right.
+mise run --affected --affected-json --affected-base '@-' --affected-head '@' '//...:check' >"$TMPDIR/clean.json"
+assert_json "jq '[.projects, .tasks]' '$TMPDIR/clean.json'" '[[],[]]'
 
 # No JJ command between this edit and the query. A stale snapshot would select nothing.
 echo changed >lib/input
 mise run --affected --affected-json --affected-base '@-' --affected-head '@' '//...:check' >"$TMPDIR/selected.json"
 assert_json "jq '[.projects[].id] | sort' '$TMPDIR/selected.json'" '["custom:app","custom:lib"]'
 assert_json "jq '[.tasks[].name] | sort' '$TMPDIR/selected.json'" '["//app:check","//lib:check"]'
-assert_succeed "jq -e '.projects[] | select(.id==\"custom:app\") | any(.reasons[]; .type==\"dependent\" and .dependency==\"custom:lib\")' '$TMPDIR/selected.json'"
-assert "test ! -e app/executed && test ! -e lib/executed && test ! -e other/executed"
+assert_json "jq '.projects[] | select(.id==\"custom:app\") | .reasons' '$TMPDIR/selected.json'" \
+  '[{"type":"dependent","dependency":"custom:lib"}]'
 
-# Explicit equal revisions have a known empty diff. A bad revision is a diagnostic.
+# Only the old range selects other. Ignoring the requested revisions would return app and lib.
+mise run --affected --affected-json --affected-base "$base" --affected-head "$right" '//...:check' >"$TMPDIR/history.json"
+assert_json "jq '[.projects[].id] | sort' '$TMPDIR/history.json'" '["custom:other"]'
+assert_json "jq '[.tasks[].name] | sort' '$TMPDIR/history.json'" '["//other:check"]'
 mise run --affected --affected-json --affected-base "$left" --affected-head "$left" '//...:check' >"$TMPDIR/empty.json"
 assert_json "jq '[.projects, .tasks]' '$TMPDIR/empty.json'" '[[],[]]'
 assert_fail "mise run --affected --affected-json --affected-base 'missing_base' --affected-head '@' '//...:check'" "missing_base"
+assert "test ! -e app/executed && test ! -e lib/executed && test ! -e other/executed"
