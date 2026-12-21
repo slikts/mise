@@ -15,22 +15,36 @@ env.PRIVATE = "private-marker"
 sources = ["input"]
 outputs = ["report.json"]
 run = 'echo "$MISE_TASK_NAME" >>calls && echo "$SNAPSHOT" >report.json'
+
+[tasks.bare]
+description = ""
+tags = []
+depends = []
+sources = []
+outputs = []
+env.SNAPSHOT = '{% if task is defined %}{{ task | json_encode }}{% else %}null{% endif %}'
+env.PRIVATE = "private-marker"
+run = 'echo "$SNAPSHOT" >bare.json'
 TOML
 
 for project in east west; do
   echo input >"$project/input"
   cat >"$project/mise.toml" <<'TOML'
 [tasks.prepare]
-run = "true"
+usage = 'arg "<secret>"'
+sources = ["input"]
+outputs = ["prepared"]
+run = 'printf "%s:%s\n" "{{usage.secret}}" "$DEP_PRIVATE" >prepared'
 [tasks.report]
 extends = "report"
 description = "Render {{ env.LABEL }}"
-depends = ["prepare"]
+depends = [{ task = "prepare", args = ["dep-arg-sentinel"], env = { DEP_PRIVATE = "dep-env-sentinel" } }]
 TOML
 done
 
 export LABEL=one
-# Stock control. Both tasks are discoverable and their dispatch identities differ.
+# First verify both dispatch identities and delivery of the values that the
+# projection must keep private.
 for project in east west; do
   task="//$project:report"
   mise tasks info "$task" --json >"$project/info.json"
@@ -38,22 +52,51 @@ for project in east west; do
   assert "jq -r '.tags[]' $project/info.json" report
   mise run --task-cache off "$task"
   assert "cat $project/calls" "$task"
+  assert "cat $project/prepared" "dep-arg-sentinel:dep-env-sentinel"
 done
 
+# An unchanged snapshot stays fresh even when invoked again with --task-cache off.
+mise run --task-cache off //east:report
+assert "wc -l <east/calls | tr -d ' '" 1
+
+mise tasks info //:bare --json >bare-info.json
+assert_succeed "jq -e '.tags == [] and .description == \"\" and .depends == [] and .sources == [] and .outputs == [] and .secrets == []' bare-info.json"
+mise run --task-cache off //:bare
+assert "test -s bare.json"
+
+# Keep the selector. Omit private fields and their values throughout the record.
 for project in east west; do
   assert_succeed "jq -e --slurpfile info $project/info.json '
-    .name == \$info[0].name and .tags == \$info[0].tags and
-    .description == \$info[0].description and .depends == [\"prepare\"] and
-    .sources == [\"input\"] and .outputs == \$info[0].outputs and
-    .config_sources == \$info[0].config_sources and
+    type == \"object\" and
+    has(\"name\") and .name == \$info[0].name and
+    has(\"tags\") and .tags == \$info[0].tags and
+    has(\"description\") and .description == \$info[0].description and
+    has(\"depends\") and .depends == [\"prepare\"] and
+    has(\"sources\") and .sources == [\"input\"] and
+    has(\"outputs\") and .outputs == \$info[0].outputs and
+    has(\"config_sources\") and .config_sources == \$info[0].config_sources and
     (has(\"env\") or has(\"run\") or has(\"secrets\") | not)
   ' $project/report.json"
   assert_not_contains "cat $project/report.json" private-marker
+  assert_not_contains "cat $project/report.json" dep-arg-sentinel
+  assert_not_contains "cat $project/report.json" dep-env-sentinel
 done
 
-# An unchanged snapshot stays fresh. A new one must reach the task even without artifacts.
-mise run --task-cache off //east:report
-assert "wc -l <east/calls | tr -d ' '" 1
+# Explicitly empty projected fields remain present while redacted fields stay omitted.
+assert_succeed "jq -e --slurpfile info bare-info.json '
+  type == \"object\" and
+  has(\"name\") and .name == \$info[0].name and
+  has(\"tags\") and .tags == [] and
+  has(\"description\") and .description == \"\" and
+  has(\"depends\") and .depends == [] and
+  has(\"sources\") and .sources == [] and
+  has(\"outputs\") and .outputs == [] and
+  has(\"config_sources\") and .config_sources == \$info[0].config_sources and
+  (has(\"env\") or has(\"run\") or has(\"secrets\") | not)
+' bare.json"
+assert_not_contains "cat bare.json" private-marker
+
+# A new snapshot must reach the task even without artifact caching or config edits.
 LABEL=two mise run --task-cache off //east:report
 assert "jq -r .description east/report.json" "Render two"
 assert "jq -r .description west/report.json" "Render one"
