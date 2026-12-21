@@ -175,11 +175,15 @@ the ones your branch affects:
 mise run --affected --affected-base origin/main test:unit ::: test:e2e ::: test:integration
 ```
 
-A change confined to `tests/` runs only `test:integration`, and only the
-targets that changed. Any other change runs the unit tests, which run every
-integration target too, and a change to what the binary is built from also
-runs the E2E tests. CI makes the same selection for a pull request once it
-is ready for review; a draft runs no tests.
+When only top-level `tests/*.rs` files are added or modified, this runs
+just those Cargo integration targets. A deleted target or a change to a
+shared module under `tests/` selects all integration targets.
+
+On a ready pull request, CI checks formatting and runs
+`test:integration --lint` when Mise selects only that task. This runs
+Clippy and the tests on the same targets. Other changes and inconclusive
+selections keep the full platform checks, which already include integration
+tests. The test workflow skips draft pull requests.
 
 ## Linting and formatting {#linting-and-formatting}
 

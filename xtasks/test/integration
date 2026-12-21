@@ -4,6 +4,8 @@
 # outside tests/, so this task owns only the changes inside it.
 #MISE sources=["tests/**"]
 #MISE outputs=[]
+#USAGE flag "--lint" help="Run Clippy on the selected targets before testing"
+#USAGE arg "[filter]" help="Run tests matching this name"
 set -euo pipefail
 
 # Under `mise run --affected`, a change confined to top-level tests/<name>.rs
@@ -32,4 +34,7 @@ if [[ ${#targets[@]} -eq 0 ]]; then
 	targets=(--test '*')
 fi
 
-exec cargo test --all-features -p mise "${targets[@]}" "$@"
+if [[ ${usage_lint:-false} == true ]]; then
+	cargo clippy --all-features -p mise "${targets[@]}" -- -D warnings
+fi
+exec cargo test --all-features -p mise "${targets[@]}" ${usage_filter:+"$usage_filter"}

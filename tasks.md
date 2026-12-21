@@ -282,9 +282,16 @@ Run end-to-end tests
 
 ## `test:integration`
 
-- **Usage:** `test:integration`
-
 Run the integration test targets in tests/
+
+
+- **Usage:** `test:integration [--lint] [filter]`
+
+### Arguments
+- **`[filter]`** — Run tests matching this name
+
+### Flags
+- **`--lint`** — Run Clippy on the selected targets before testing
 
 ## `test:perf`
 

@@ -43,10 +43,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      # 'true' runs the build, unit and e2e jobs on every platform.
+      # Only a selection of test:integration alone takes the focused path.
       full-ci: ${{ steps.classify.outputs.full-ci }}
-      # 'true' runs the integration job.
-      integration: ${{ steps.classify.outputs.integration }}
       deps-changed: ${{ steps.deps.outputs.deps-changed }}
       # 'true' runs the Windows jobs on the self-hosted pool, anything else on windows-latest.
       windows-self-hosted: ${{ steps.self-hosted-queue.outputs.windows-self-hosted || steps.windows-runner.outputs.windows-self-hosted }}
@@ -214,11 +212,9 @@ jobs:
             fi
           done
 
-      # A pull request runs the checks that `mise run --affected` selects from the
-      # `sources` of the test tasks, as it does locally: the platform jobs for
-      # test:unit-ci or test:e2e, the integration job for test:integration. Other
-      # events, and a selection that fails, run everything. This loads the pull
-      # request's mise config, so it runs last, without tokens.
+      # Only narrow a PR when the integration task covers the entire change.
+      # The full matrix already runs all integration targets. This loads the
+      # pull request's mise config, so it runs last, without tokens.
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         if: github.event_name == 'pull_request'
         with:
@@ -236,24 +232,24 @@ jobs:
           MISE_TASK_RUN_AUTO_INSTALL: "0"
         run: |
           full_ci=true
-          integration=true
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            # The platform jobs run every integration target.
-            integration=false
-          elif selection=$(mise run --affected --affected-committed \
-            --affected-base "$BASE_SHA" --affected-head "$HEAD_SHA" --affected-json \
-            test:unit-ci ::: test:e2e ::: test:integration) &&
-            tasks=$(jq -r '.tasks[].name' <<<"$selection"); then
-            echo "Affected: ${tasks//$'\n'/ }"
-            grep -qxE 'test:unit-ci|test:e2e' <<<"$tasks" || full_ci=false
-            grep -qx 'test:integration' <<<"$tasks" || integration=false
-          else
-            echo "::warning::mise could not select the affected checks; running all of them"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if selection=$(mise run --affected --affected-committed \
+              --affected-base "$BASE_SHA" --affected-head "$HEAD_SHA" --affected-json \
+              test:unit-ci ::: test:e2e ::: test:integration) &&
+              tasks=$(jq -ce '[.tasks[].name]' <<<"$selection"); then
+              echo "Affected: $tasks"
+              if [[ "$tasks" == '["test:integration"]' ]]; then
+                full_ci=false
+              fi
+            else
+              echo "::warning::mise could not select the affected checks; running all of them"
+            fi
           fi
           echo "full-ci=$full_ci" >> "$GITHUB_OUTPUT"
-          echo "integration=$integration" >> "$GITHUB_OUTPUT"
 
   build-ubuntu:
+    needs: [classify-changes]
+    if: needs.classify-changes.outputs.full-ci == 'true'
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu' }}
     timeout-minutes: 60
     env:
@@ -463,6 +459,7 @@ jobs:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
     timeout-minutes: 80
     needs: [classify-changes, build-ubuntu]
+    if: needs.classify-changes.outputs.full-ci == 'true'
     env:
       # Still on rust-cache: the mise Cargo wrapper stays off here.
       MBX_DISABLE: "1"
@@ -725,7 +722,7 @@ jobs:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu' }}
     timeout-minutes: 60
     needs: [classify-changes]
-    if: needs.classify-changes.outputs.integration == 'true'
+    if: needs.classify-changes.outputs.full-ci == 'false'
     env:
       MBX_DISABLE: "0"
       MBX_TARGET_VIEWS: "0"
@@ -760,14 +757,15 @@ jobs:
           version: 2026.12.14
           install: false
           cache: false
-      - name: Run the affected integration targets
+      - run: rustup component add clippy rustfmt && cargo fmt --all -- --check
+      - name: Lint and run the affected integration targets
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: >-
           mise run --affected --affected-committed
           --affected-base "$BASE_SHA" --affected-head "$HEAD_SHA"
-          test:integration
+          test:integration --lint
 
   windows-unit:
     runs-on: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && fromJSON('["self-hosted", "jdx-win-trusted-v1"]') || 'windows-latest' }}
@@ -913,25 +911,19 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
         run: |
           full_ci="${{ needs.classify-changes.outputs.full-ci }}"
-          if [ "${{ needs.build-ubuntu.result }}" != "success" ]; then
-            echo "build-ubuntu failed or was skipped"
+          if [[ "${{ needs.classify-changes.result }}" != success || ! "$full_ci" =~ ^(true|false)$ ]]; then
+            echo "check selection failed or was skipped"
             exit 1
           fi
-          if [ "${{ needs.lint.result }}" != "success" ]; then
-            echo "lint failed or was skipped"
-            exit 1
-          fi
-          if [ "${{ needs.classify-changes.outputs.integration }}" == "true" ]; then
-            if [ "${{ needs.integration.result }}" != "success" ]; then
-              echo "integration failed or was skipped"
+          if [ "$full_ci" == "true" ]; then
+            if [ "${{ needs.integration.result }}" != "skipped" ]; then
+              echo "integration should be skipped"
               exit 1
             fi
-          elif [ "${{ needs.integration.result }}" != "skipped" ]; then
-            echo "integration should be skipped"
-            exit 1
-          fi
-
-          if [ "$full_ci" == "true" ]; then
+            if [ "${{ needs.build-ubuntu.result }}" != "success" ] || [ "${{ needs.lint.result }}" != "success" ]; then
+              echo "build-ubuntu or lint failed or was skipped"
+              exit 1
+            fi
             if [ "${{ needs.build-windows.result }}" != "success" ]; then
               echo "build-windows failed or was skipped"
               exit 1
@@ -966,7 +958,13 @@ jobs:
               exit 1
             fi
           else
+            if [ "${{ needs.integration.result }}" != "success" ]; then
+              echo "integration failed or was skipped"
+              exit 1
+            fi
             for result in \
+              "${{ needs.build-ubuntu.result }}" \
+              "${{ needs.lint.result }}" \
               "${{ needs.build-windows.result }}" \
               "${{ needs.unit.result }}" \
               "${{ needs.e2e.result }}" \
