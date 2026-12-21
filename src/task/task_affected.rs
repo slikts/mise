@@ -311,7 +311,7 @@ impl<'a> AffectedRepos<'a> {
             .iter()
             .chain(config.project_root.iter())
             .find_map(|dir| checkout_root(dir, None))
-            .ok_or_else(|| eyre!("--affected needs a Git repository"))?;
+            .ok_or_else(|| eyre!("--affected needs a Git or Jujutsu repository"))?;
         let mut changes = revisions.changed_paths(&root)?;
         add_submodule_changes(&root, &mut changes, 0);
         Ok(Self {
@@ -355,8 +355,7 @@ impl<'a> AffectedRepos<'a> {
     /// counted in the default checkout.
     fn nested_changes(&self, root: &Path) -> WorkspaceChanges {
         let default_changes = &self.repos[0].1;
-        let mut candidates =
-            vec![default_changes.revisions_for(&self.revisions.base, &self.revisions.head)];
+        let mut candidates = vec![default_changes.revisions_like(self.revisions)];
         candidates.extend(default_changes.working_tree_revisions());
         for revisions in candidates {
             match revisions.changed_paths(root) {
@@ -387,7 +386,7 @@ impl<'a> AffectedRepos<'a> {
 /// submodule removed in the range has no head commit and stays that single path.
 fn add_submodule_changes(root: &Path, changes: &mut WorkspaceChanges, depth: usize) {
     // Submodules nest rarely; the bound only stops a cycle of symlinks.
-    if depth > 16 {
+    if depth > 16 || changes.is_jj() {
         return;
     }
     let git = Git::new(root);
@@ -482,6 +481,9 @@ fn add_submodule_untracked(
 /// dunce, because Git does not accept the `\\?\` paths `canonicalize` gives on Windows.
 fn checkout_root(dir: &Path, top: Option<&Path>) -> Option<PathBuf> {
     let dir = dir.ancestors().find(|dir| dir.is_dir())?;
+    if let Some(jj_root) = crate::task::workspace::git::jj::find_workspace_root(dir) {
+        return Some(jj_root);
+    }
     let root = Git::new(dir).toplevel().ok()?;
     let mut root = dunce::canonicalize(&root).unwrap_or(root);
     if let Some(top) = top {
@@ -822,6 +824,23 @@ mod tests {
         assert_eq!(
             changed_definition(&root, &root.join("mise.toml"), &changes),
             [PathBuf::from("mise.toml"), PathBuf::from("real/mise.toml")]
+        );
+    }
+
+    #[test]
+    fn checkout_root_detects_non_colocated_jj_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".jj")).unwrap();
+        std::fs::create_dir_all(root.join("packages/app")).unwrap();
+
+        assert_eq!(
+            checkout_root(&root.join("packages/app"), None),
+            Some(root.clone())
+        );
+        assert_eq!(
+            checkout_root(&root.join("packages/app/missing"), None),
+            Some(root)
         );
     }
 }

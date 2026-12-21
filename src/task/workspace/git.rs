@@ -6,6 +6,9 @@ use eyre::{Result, eyre};
 
 use crate::git::Git;
 
+#[path = "jj.rs"]
+pub(crate) mod jj;
+
 const DEFAULT_BASE: &str = "HEAD~1";
 const DEFAULT_HEAD: &str = "HEAD";
 
@@ -29,12 +32,14 @@ impl AffectedSources {
     }
 }
 
-/// Git revisions used to discover changed workspace paths.
+/// Git or Jujutsu revisions used to discover changed workspace paths.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceGitRevisions {
     pub base: String,
     pub head: String,
     sources: AffectedSources,
+    base_explicit: bool,
+    head_explicit: bool,
 }
 
 /// Changed workspace paths, remembering which source each came from so a path's
@@ -48,12 +53,16 @@ pub struct WorkspaceChanges {
     head: String,
     /// The sources that were actually compared, after defaults and the checkout check.
     sources: AffectedSources,
+    jj: Option<jj::JjChangeEvidence>,
 }
 
 impl WorkspaceChanges {
     /// Describes what was compared, such as `HEAD~1...HEAD` or `uncommitted, untracked`,
     /// for an explanation header.
     pub fn compared(&self, revisions: &WorkspaceGitRevisions) -> String {
+        if let Some(jj) = &self.jj {
+            return jj.compared();
+        }
         let mut parts = Vec::new();
         if self.sources.committed {
             parts.push(format!("{}...{}", revisions.base, revisions.head));
@@ -67,6 +76,11 @@ impl WorkspaceChanges {
         parts.join(", ")
     }
 
+    /// Whether these changes were collected from a Jujutsu workspace.
+    pub(crate) fn is_jj(&self) -> bool {
+        self.jj.is_some()
+    }
+
     /// Revisions for another checkout, such as a submodule, that compare the same kinds of
     /// change as these changes did.
     pub fn revisions_for(&self, base: &str, head: &str) -> WorkspaceGitRevisions {
@@ -74,6 +88,23 @@ impl WorkspaceChanges {
             base: base.to_string(),
             head: head.to_string(),
             sources: self.sources,
+            base_explicit: true,
+            head_explicit: true,
+        }
+    }
+
+    /// Revisions for an unrelated nested checkout, keeping whether the base and head
+    /// were explicitly requested so each checkout falls back to its own VCS defaults.
+    pub(crate) fn revisions_like(
+        &self,
+        revisions: &WorkspaceGitRevisions,
+    ) -> WorkspaceGitRevisions {
+        WorkspaceGitRevisions {
+            base: revisions.base.clone(),
+            head: revisions.head.clone(),
+            sources: self.sources,
+            base_explicit: revisions.base_explicit,
+            head_explicit: revisions.head_explicit,
         }
     }
 
@@ -143,6 +174,7 @@ impl WorkspaceChanges {
             merge_base: self.sources.committed.then(|| from.to_string()),
             head: to.to_string(),
             sources,
+            jj: None,
         })
     }
 
@@ -157,6 +189,8 @@ impl WorkspaceChanges {
             base: DEFAULT_HEAD.to_string(),
             head: DEFAULT_HEAD.to_string(),
             sources,
+            base_explicit: false,
+            head_explicit: false,
         })
     }
 
@@ -170,6 +204,12 @@ impl WorkspaceChanges {
         git: &Git,
         path: &Path,
     ) -> Result<Vec<(Option<String>, Option<String>)>> {
+        if let Some(jj) = &self.jj {
+            if !self.paths.contains(path) {
+                return Ok(Vec::new());
+            }
+            return jj.file_versions(&git.dir, path);
+        }
         let mut versions = Vec::new();
         if let (Some(merge_base), true) = (&self.merge_base, self.committed.contains(path)) {
             versions.push((
@@ -190,9 +230,14 @@ impl WorkspaceChanges {
 
 impl WorkspaceGitRevisions {
     /// Resolves explicit revisions, mise environment overrides, CI metadata,
-    /// and finally the local `HEAD~1...HEAD` default, in that order.
+    /// and finally the local repository default (`HEAD~1...HEAD` for Git,
+    /// `@-...@` for Jujutsu), in that order.
     pub fn resolve(base: Option<&str>, head: Option<&str>, sources: AffectedSources) -> Self {
-        Self::resolve_with(base, head, sources, |name| env::var(name).ok())
+        let is_jj = env::current_dir()
+            .ok()
+            .or_else(|| crate::dirs::CWD.clone())
+            .is_some_and(|dir| jj::find_workspace_root(&dir).is_some());
+        Self::resolve_with_vcs(base, head, sources, is_jj, |name| env::var(name).ok())
     }
 
     fn resolve_with(
@@ -201,11 +246,20 @@ impl WorkspaceGitRevisions {
         sources: AffectedSources,
         get_env: impl Fn(&str) -> Option<String>,
     ) -> Self {
-        let base = nonempty(base)
+        Self::resolve_with_vcs(base, head, sources, false, get_env)
+    }
+
+    fn resolve_with_vcs(
+        base: Option<&str>,
+        head: Option<&str>,
+        sources: AffectedSources,
+        is_jj: bool,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let explicit_base = nonempty(base)
             .map(str::to_string)
             .or_else(|| env_value(&get_env, "MISE_AFFECTED_BASE"))
-            .or_else(|| ci_base(&get_env))
-            .unwrap_or_else(|| DEFAULT_BASE.to_string());
+            .or_else(|| ci_base(&get_env));
         // The source env vars are read here rather than bound to the flags, because a flag
         // bound to an env var would count as given and demand `--affected` on every `mise run`.
         let sources = AffectedSources {
@@ -213,26 +267,99 @@ impl WorkspaceGitRevisions {
             uncommitted: sources.uncommitted || env_enabled(&get_env, "MISE_AFFECTED_UNCOMMITTED"),
             untracked: sources.untracked || env_enabled(&get_env, "MISE_AFFECTED_UNTRACKED"),
         };
-        let head = nonempty(head)
+        let explicit_head = nonempty(head)
             .map(str::to_string)
             .or_else(|| env_value(&get_env, "MISE_AFFECTED_HEAD"))
-            .or_else(|| ci_head(&get_env))
-            .unwrap_or_else(|| DEFAULT_HEAD.to_string());
+            .or_else(|| ci_head(&get_env));
+        let base_explicit = explicit_base.is_some();
+        let head_explicit = explicit_head.is_some();
+        let (default_base, default_head) = if is_jj {
+            (jj::DEFAULT_BASE, jj::DEFAULT_HEAD)
+        } else {
+            (DEFAULT_BASE, DEFAULT_HEAD)
+        };
+        let head = explicit_head.unwrap_or_else(|| default_head.to_string());
+        let base = explicit_base.unwrap_or_else(|| {
+            if is_jj && head_explicit {
+                format!("parents({head})")
+            } else {
+                default_base.to_string()
+            }
+        });
         Self {
             base,
             head,
             sources,
+            base_explicit,
+            head_explicit,
         }
     }
 
     /// Collects workspace-relative paths changed in the selected sources.
     ///
-    /// The working tree only counts when `head` is the current checkout. By
-    /// default a different `head` leaves a pure commit range; asking for
+    /// For Jujutsu workspaces, uses Jujutsu's native merged-parent diff (`jj diff -r @`)
+    /// by default and explicit `--from`/`--to` revisions when provided.
+    ///
+    /// For Git repositories, the working tree only counts when `head` is the current
+    /// checkout. By default a different `head` leaves a pure commit range; asking for
     /// uncommitted or untracked files explicitly alongside one is an error.
     pub fn changed_paths(&self, workspace_root: &Path) -> Result<WorkspaceChanges> {
+        if let Some(jj_root) = jj::find_workspace_root(workspace_root) {
+            return self.changed_paths_jj(&jj_root, workspace_root);
+        }
+        self.changed_paths_git(workspace_root)
+    }
+
+    fn changed_paths_jj(&self, jj_root: &Path, workspace_root: &Path) -> Result<WorkspaceChanges> {
+        let comparison = jj::JjComparison::from_revisions(
+            &self.base,
+            self.base_explicit,
+            &self.head,
+            self.head_explicit,
+        )?;
+        let head = comparison.head().to_string();
+        let sources = if self.sources.is_default() {
+            AffectedSources {
+                committed: true,
+                uncommitted: false,
+                untracked: false,
+            }
+        } else if self.sources.wants_working_tree() && !jj::is_working_copy_commit(jj_root, &head)?
+        {
+            return Err(eyre!(
+                "--affected-uncommitted and --affected-untracked need the head revision to be the current checkout, but head is {head}"
+            ));
+        } else {
+            self.sources
+        };
+        let paths = jj::changed_paths(jj_root, workspace_root, &comparison)?;
+        Ok(WorkspaceChanges {
+            paths,
+            committed: BTreeSet::new(),
+            working_tree: BTreeSet::new(),
+            merge_base: None,
+            head,
+            sources,
+            jj: Some(jj::JjChangeEvidence {
+                root: jj_root.to_path_buf(),
+                comparison,
+            }),
+        })
+    }
+
+    fn changed_paths_git(&self, workspace_root: &Path) -> Result<WorkspaceChanges> {
+        let base = if self.base_explicit {
+            self.base.as_str()
+        } else {
+            DEFAULT_BASE
+        };
+        let head = if self.head_explicit {
+            self.head.as_str()
+        } else {
+            DEFAULT_HEAD
+        };
         let git = Git::new(workspace_root);
-        let on_checkout = git.same_commit(&self.head, DEFAULT_HEAD)?;
+        let on_checkout = git.same_commit(head, DEFAULT_HEAD)?;
         let sources = if self.sources.is_default() {
             AffectedSources {
                 committed: true,
@@ -241,8 +368,7 @@ impl WorkspaceGitRevisions {
             }
         } else if self.sources.wants_working_tree() && !on_checkout {
             return Err(eyre!(
-                "--affected-uncommitted and --affected-untracked need the head revision to be the current checkout, but head is {}",
-                self.head
+                "--affected-uncommitted and --affected-untracked need the head revision to be the current checkout, but head is {head}"
             ));
         } else {
             self.sources
@@ -252,8 +378,8 @@ impl WorkspaceGitRevisions {
         let mut working_tree = BTreeSet::new();
         let mut merge_base = None;
         if sources.committed {
-            committed = git.changed_paths(&self.base, &self.head)?;
-            merge_base = Some(git.merge_base(&self.base, &self.head)?);
+            committed = git.changed_paths(base, head)?;
+            merge_base = Some(git.merge_base(base, head)?);
         }
         if sources.uncommitted {
             working_tree.extend(git.uncommitted_paths()?);
@@ -268,8 +394,9 @@ impl WorkspaceGitRevisions {
             committed,
             working_tree,
             merge_base,
-            head: self.head.clone(),
+            head: head.to_string(),
             sources,
+            jj: None,
         })
     }
 }
@@ -361,6 +488,8 @@ mod tests {
                 base: "release-base".to_string(),
                 head: "release-head".to_string(),
                 sources: AffectedSources::default(),
+                base_explicit: true,
+                head_explicit: true,
             }
         );
     }
@@ -662,6 +791,107 @@ mod tests {
                 (Some("0\n".to_string()), Some("1\n".to_string())),
                 (Some("1\n".to_string()), Some("0\n".to_string())),
             ]
+        );
+    }
+
+    #[test]
+    fn jj_defaults_use_merged_parent_semantics_and_preserve_explicit_revisions() {
+        let jj_default = WorkspaceGitRevisions::resolve_with_vcs(
+            None,
+            None,
+            AffectedSources::default(),
+            true,
+            |_| None,
+        );
+        assert_eq!(jj_default.base, jj::DEFAULT_BASE);
+        assert_eq!(jj_default.head, jj::DEFAULT_HEAD);
+        assert!(!jj_default.base_explicit);
+        assert!(!jj_default.head_explicit);
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let jj = |args: &[&str]| {
+            let output = Command::new("jj")
+                .current_dir(root)
+                .env("JJ_USER", "Test")
+                .env("JJ_EMAIL", "test@example.com")
+                .args(["--no-pager", "--color=never"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "jj {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        jj(&["git", "init", "--no-colocate", "."]);
+        std::fs::write(root.join("Cargo.lock"), "v0\n").unwrap();
+        let base = jj(&["log", "-r", "@", "--no-graph", "-T", "commit_id"])
+            .trim()
+            .to_string();
+        jj(&["new", &base]);
+        std::fs::write(root.join("left.txt"), "left\n").unwrap();
+        let left = jj(&["log", "-r", "@", "--no-graph", "-T", "commit_id"])
+            .trim()
+            .to_string();
+        jj(&["new", &base]);
+        std::fs::write(root.join("right.txt"), "right\n").unwrap();
+        let right = jj(&["log", "-r", "@", "--no-graph", "-T", "commit_id"])
+            .trim()
+            .to_string();
+        jj(&["new", &left, &right]);
+
+        // Even when resolved without JJ cwd context, changed_paths inspects workspace_root.
+        let default_changes = local_revisions(AffectedSources::default())
+            .changed_paths(root)
+            .unwrap();
+        assert!(default_changes.is_jj());
+        assert!(default_changes.paths.is_empty());
+        assert_eq!(default_changes.compared(&jj_default), "@-...@");
+
+        // Live edit without any preceding JJ command is snapshotted on first query.
+        std::fs::write(root.join("Cargo.lock"), "v1\n").unwrap();
+        let edited = local_revisions(AffectedSources::default())
+            .changed_paths(root)
+            .unwrap();
+        assert_eq!(edited.paths, paths(&["Cargo.lock"]));
+        assert_eq!(
+            edited
+                .file_versions(&Git::new(root), Path::new("Cargo.lock"))
+                .unwrap(),
+            vec![(Some("v0\n".to_string()), Some("v1\n".to_string()))]
+        );
+
+        // Explicit working-tree flags fail when head is not `@`.
+        let non_checkout = WorkspaceGitRevisions::resolve_with_vcs(
+            Some(&base),
+            Some(&right),
+            AffectedSources {
+                uncommitted: true,
+                ..AffectedSources::default()
+            },
+            true,
+            |_| None,
+        );
+        assert!(non_checkout.changed_paths(root).is_err());
+
+        // Inherited JJ default env vars still work on multi-parent merges.
+        let inherited = WorkspaceGitRevisions::resolve_with_vcs(
+            None,
+            None,
+            AffectedSources::default(),
+            true,
+            |name| match name {
+                "MISE_AFFECTED_BASE" => Some("@-".to_string()),
+                "MISE_AFFECTED_HEAD" => Some("@".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            inherited.changed_paths(root).unwrap().paths,
+            paths(&["Cargo.lock"])
         );
     }
 }
