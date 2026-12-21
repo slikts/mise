@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# The same query must follow the caller through directory, profile, and trust changes.
+# The same query must follow the caller through directory, profile, env, and trust changes.
 require_cmd nu
 require_cmd nus
 for directory in left right untrusted; do
   mkdir "$directory"
   cat >"$directory/mise.toml" <<TOML
+[tasks.inspect]
+description = "{{ env.PROJECT }}|{{ env.SIDE | default(value='none') }}|{{ env.CALLER | default(value='none') }}"
+run = "touch ran"
+
 [env]
 PROJECT = "$directory"
-
-[tasks.inspect]
-description = "$directory"
-run = "touch ran"
 TOML
 done
+echo 'SIDE = "left-only"' >>left/mise.toml
 cat >right/mise.test.toml <<'TOML'
-[tasks.inspect]
-description = "right profile"
-run = "touch ran"
+[env]
+PROJECT = "right profile"
 TOML
 
 # Override the harness-wide trust and auto-yes defaults for this fixture only.
@@ -26,63 +26,126 @@ unset CI GITHUB_ACTIONS GITHUB_ACTION
 
 # Confirm genuine trust separation directly against the CLI before Nu queries run.
 assert_matches "mise -C left trust --show" ': trusted$'
+assert_matches "mise -C right trust --show" ': trusted$'
 assert_matches "mise -C untrusted trust --show" ': untrusted$'
 assert_fail "mise -C untrusted tasks info --json inspect" "not trusted"
 assert_fail "mise -C untrusted tasks plan --json inspect" "not trusted"
 
 cat >queries.nu <<'NU'
 use std/assert
+
+let expected_type = if $mode == 'plugin' { 'plugin' } else { 'custom' }
+assert equal (which 'mise tasks info' | get 0.type) $expected_type
+assert equal (which 'mise tasks plan' | get 0.type) $expected_type
+
+# Nusage's generated fallback runs ^mise and raises a generic non-zero exit
+# error in Nu while writing the CLI diagnostic to stderr. Native plugin
+# commands must carry the trust/missing diagnostic directly in the Nu error.
+def capture-fail [err_file: path, run: closure] {
+  let caught = try {
+    if $mode == 'fallback' {
+      do $run err> $err_file | ignore
+    } else {
+      do $run | ignore
+    }
+    null
+  } catch {|e| $e.rendered }
+  assert not equal $caught null
+  if $mode == 'fallback' {
+    open --raw $err_file
+  } else {
+    $caught
+  }
+}
+
+$env.CALLER = 'caller-a'
+$env.PROJECT = 'caller-project'
+
 cd left
 let expected = (^mise tasks info --json inspect | from json)
 assert equal (mise tasks info inspect) $expected
 assert equal (mise tasks plan inspect) (^mise tasks plan --json inspect | from json)
-assert equal $expected.description left
+assert equal $expected.description 'left|left-only|caller-a'
+assert equal $env.PROJECT 'caller-project'
+assert ('SIDE' not-in $env)
+
 cd ../right
-assert equal (mise tasks info inspect).description right
+assert equal (mise tasks info inspect).description 'right|none|caller-a'
+assert equal (mise tasks info inspect) (^mise tasks info --json inspect | from json)
+assert equal (mise tasks plan inspect) (^mise tasks plan --json inspect | from json)
+$env.CALLER = 'caller-b'
+assert equal (mise tasks info inspect).description 'right|none|caller-b'
 $env.MISE_ENV = 'test'
-assert equal (mise tasks info inspect).description 'right profile'
+assert equal (mise tasks info inspect).description 'right profile|none|caller-b'
 hide-env MISE_ENV
-assert equal (mise tasks info inspect).description right
-open --raw mise.toml | str replace 'description = "right"' 'description = "edited"' | collect | save -f mise.toml
-assert equal (mise tasks info inspect).description edited
-let missing = try { mise tasks info missing | ignore; false } catch { true }
-assert $missing
+assert equal (mise tasks info inspect).description 'right|none|caller-b'
+hide-env CALLER
+assert equal (mise tasks info inspect).description 'right|none|none'
+open --raw mise.toml | str replace 'PROJECT = "right"' 'PROJECT = "edited"' | collect | save -f mise.toml
+assert equal (mise tasks info inspect).description 'edited|none|none'
+
+let missing_diag = (capture-fail ../missing.err { mise tasks info missing })
+assert ($missing_diag | str lowercase | str contains 'task not found')
+assert (not ($missing_diag | str lowercase | str contains 'not trusted'))
+
 cd ../untrusted
 let cli_denied_info = (^mise tasks info --json inspect | complete)
 let cli_denied_plan = (^mise tasks plan --json inspect | complete)
 assert not equal $cli_denied_info.exit_code 0
-assert ($cli_denied_info.stderr | str contains 'not trusted')
+assert ($cli_denied_info.stderr | str lowercase | str contains 'not trusted')
 assert not equal $cli_denied_plan.exit_code 0
-assert ($cli_denied_plan.stderr | str contains 'not trusted')
-let denied_info = try { mise tasks info inspect | ignore; false } catch { true }
-let denied_plan = try { mise tasks plan inspect | ignore; false } catch { true }
-assert $denied_info
-assert $denied_plan
+assert ($cli_denied_plan.stderr | str lowercase | str contains 'not trusted')
+
+let denied_info_diag = (capture-fail ../untrusted-info.err { mise tasks info inspect })
+assert ($denied_info_diag | str lowercase | str contains 'not trusted')
+assert (not ($denied_info_diag | str lowercase | str contains 'task not found'))
+let denied_plan_diag = (capture-fail ../untrusted-plan.err { mise tasks plan inspect })
+assert ($denied_plan_diag | str lowercase | str contains 'not trusted')
+assert (not ($denied_plan_diag | str lowercase | str contains 'task not found'))
+
+# The sibling remains trusted. A trust change must take effect in this session.
 cd ../left
 assert equal (mise tasks info inspect) (^mise tasks info --json inspect | from json)
 assert equal (mise tasks plan inspect) (^mise tasks plan --json inspect | from json)
-assert equal (mise tasks info inspect).description left
+assert equal (mise tasks info inspect).description 'left|left-only|none'
+
+cd ../untrusted
+^mise trust | ignore
+assert equal (mise tasks info inspect) (^mise tasks info --json inspect | from json)
+assert equal (mise tasks plan inspect) (^mise tasks plan --json inspect | from json)
+assert equal (mise tasks info inspect).description 'untrusted|none|none'
+
+cd ../left
 NU
 
-# Run the complete scenario against the CLI fallback before requiring native commands.
+# Run the complete scenario against the real generated CLI fallback first.
 cp right/mise.toml original
 mise usage >mise.kdl
 nus overlay mise.kdl --switch=--json --framing json >results.kdl
 nus generate mise.kdl --overlay results.kdl -o mise.nu
-echo 'use mise.nu ["mise tasks info" "mise tasks plan"]' >stock.nu
+cat >stock.nu <<'NU'
+use mise.nu ["mise tasks info" "mise tasks plan"]
+const mode = 'fallback'
+NU
 cat queries.nu >>stock.nu
 assert_succeed "nu -n stock.nu"
 assert "test ! -e left/ran && test ! -e right/ran && test ! -e untrusted/ran"
 
+# Reset fixture state before requiring the native plugin.
 cp original right/mise.toml
+mise -C untrusted trust --untrust
+assert_matches "mise -C untrusted trust --show" ': untrusted$'
+
 assert_succeed "command -v nu_plugin_mise"
-cat >>queries.nu <<'NU'
-# This checks PATH lookup. It cannot detect a subprocess started by absolute path.
-assert equal (which 'mise tasks info' | get 0.type) plugin
-assert equal (which 'mise tasks plan' | get 0.type) plugin
+cat >native.nu <<'NU'
+const mode = 'plugin'
+NU
+cat queries.nu >>native.nu
+cat >>native.nu <<'NU'
+# An empty PATH cannot rule out a subprocess launched by absolute path.
 $env.PATH = []
-assert equal (mise tasks info inspect).description left
+assert equal (mise tasks info inspect).description 'left|left-only|none'
 assert equal (mise tasks plan inspect).tasks.0.name inspect
 NU
-assert_succeed 'nu -n --plugins "$(command -v nu_plugin_mise)" queries.nu'
+assert_succeed 'nu -n --plugins "$(command -v nu_plugin_mise)" native.nu'
 assert "test ! -e left/ran && test ! -e right/ran && test ! -e untrusted/ran"
