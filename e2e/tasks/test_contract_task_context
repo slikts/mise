@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# A task's environment can consume the effective definition of this invocation.
+# Keep the config byte-identical across invocations so only the rendered label changes.
+require_cmd jq
+require_cmd fnox
+mkdir east west
+cat >fnox.toml <<'TOML'
+root = true
+
+[secrets]
+REPORT_SECRET = { default = "report-secret-sentinel", env = "exec" }
+TOML
+printf %s 'report-secret-sentinel' >"$TMPDIR/expected-secret"
+cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["east", "west"]
+
+[secrets.fnox]
+
+[task_templates.report]
+tags = ["report"]
+env.SNAPSHOT = '{% if task is defined %}{{ task | json_encode }}{% else %}null{% endif %}'
+env.PRIVATE = "private-marker"
+sources = ["input"]
+outputs = ["report.json"]
+run = '''
+printf %s "$REPORT_SECRET" | cmp -s - "$TMPDIR/expected-secret" || exit 1
+echo "$MISE_TASK_NAME" >>calls
+printf '%s\n' "$SNAPSHOT" >report.json
+'''
+
+[tasks.bare]
+description = ""
+tags = []
+depends = []
+sources = []
+outputs = []
+env.SNAPSHOT = '{% if task is defined %}{{ task | json_encode }}{% else %}null{% endif %}'
+env.PRIVATE = "private-marker"
+run = 'echo "$SNAPSHOT" >bare.json'
+TOML
+
+for project in east west; do
+  echo input >"$project/input"
+  cat >"$project/mise.toml" <<'TOML'
+[tasks.prepare]
+usage = 'arg "<secret>"'
+sources = ["input"]
+outputs = ["prepared"]
+run = 'printf "%s:%s\n" "{{usage.secret}}" "$DEP_PRIVATE" >prepared'
+[tasks.report]
+extends = "report"
+description = "Render {{ env.LABEL }}"
+depends = [{ task = "prepare", args = ["dep-arg-sentinel"], env = { DEP_PRIVATE = "dep-env-sentinel" } }]
+secrets = ["REPORT_SECRET"]
+TOML
+done
+
+export LABEL=one
+# First verify both dispatch identities and delivery of the values that the
+# projection must keep private.
+for project in east west; do
+  task="//$project:report"
+  mise tasks info "$task" --json >"$project/info.json"
+  assert "jq -r '.description' $project/info.json" "Render one"
+  assert "jq -r '.tags[]' $project/info.json" report
+  assert_succeed "jq -e '.secrets == [\"REPORT_SECRET\"]' $project/info.json"
+  mise run --task-cache off "$task" </dev/null
+  assert "cat $project/calls" "$task"
+  assert "cat $project/prepared" "dep-arg-sentinel:dep-env-sentinel"
+  assert "test -s $project/report.json"
+done
+
+# An unchanged snapshot stays fresh even when invoked again with --task-cache off.
+mise run --task-cache off //east:report </dev/null
+assert "wc -l <east/calls | tr -d ' '" 1
+
+mise tasks info //:bare --json >bare-info.json
+assert_succeed "jq -e '.tags == [] and .description == \"\" and .depends == [] and .sources == [] and .outputs == [] and .secrets == []' bare-info.json"
+mise run --task-cache off //:bare </dev/null
+assert "test -s bare.json"
+
+# Keep the selector. Omit private fields and their values throughout the record.
+for project in east west; do
+  assert_succeed "jq -e --slurpfile info $project/info.json '
+    type == \"object\" and
+    has(\"name\") and .name == \$info[0].name and
+    has(\"tags\") and .tags == \$info[0].tags and
+    has(\"description\") and .description == \$info[0].description and
+    has(\"depends\") and .depends == [\"prepare\"] and
+    has(\"sources\") and .sources == [\"input\"] and
+    has(\"outputs\") and .outputs == \$info[0].outputs and
+    has(\"config_sources\") and .config_sources == \$info[0].config_sources and
+    (has(\"env\") or has(\"run\") or has(\"secrets\") | not)
+  ' $project/report.json"
+  assert_not_contains "cat $project/report.json" private-marker
+  assert_not_contains "cat $project/report.json" dep-arg-sentinel
+  assert_not_contains "cat $project/report.json" dep-env-sentinel
+  assert_not_contains "cat $project/report.json" REPORT_SECRET
+  assert_succeed "jq -e --rawfile marker \"\$TMPDIR/expected-secret\" '
+    tostring | contains(\$marker) | not
+  ' $project/report.json"
+done
+
+# Explicitly empty projected fields remain present while redacted fields stay omitted.
+assert_succeed "jq -e --slurpfile info bare-info.json '
+  type == \"object\" and
+  has(\"name\") and .name == \$info[0].name and
+  has(\"tags\") and .tags == [] and
+  has(\"description\") and .description == \"\" and
+  has(\"depends\") and .depends == [] and
+  has(\"sources\") and .sources == [] and
+  has(\"outputs\") and .outputs == [] and
+  has(\"config_sources\") and .config_sources == \$info[0].config_sources and
+  (has(\"env\") or has(\"run\") or has(\"secrets\") | not)
+' bare.json"
+assert_not_contains "cat bare.json" private-marker
+
+# A new snapshot must reach the task even without artifact caching or config edits.
+LABEL=two mise run --task-cache off //east:report </dev/null
+assert "jq -r .description east/report.json" "Render two"
+assert "jq -r .description west/report.json" "Render one"
+assert "wc -l <east/calls | tr -d ' '" 2

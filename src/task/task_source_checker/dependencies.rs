@@ -4,7 +4,7 @@ use super::outputs::{
 };
 use super::{
     collect_source_metadatas, dependencies_hash_path, partial_run_path, source_existing_hash,
-    task_cache_inputs, task_cwd, task_state_key,
+    task_cache_inputs, task_context_fingerprint_path, task_cwd, task_state_key,
 };
 use crate::config::{Config, Settings};
 use crate::task::Task;
@@ -80,6 +80,12 @@ async fn dependency_entries(
         if let Ok(partial) = fs::read_to_string(partial_run_path(dep, &root)) {
             state = Some(format!(
                 "{}+partial:{partial}",
+                state.as_deref().unwrap_or("none")
+            ));
+        }
+        if let Ok(task_context) = fs::read_to_string(task_context_fingerprint_path(dep, &root)) {
+            state = Some(format!(
+                "{}+task-context:{task_context}",
                 state.as_deref().unwrap_or("none")
             ));
         }
@@ -243,10 +249,11 @@ pub(crate) async fn unkeyed_dependency_inputs(
             let root = task_cwd(dep, config).await?;
             let upstream = recorded_dependency_state(dep, &root)?
                 .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string());
-            Ok::<_, eyre::Report>((sources, upstream))
+            let task_context = dep.task_context_fingerprint(config, None, None).await?;
+            Ok::<_, eyre::Report>((sources, upstream, task_context))
         }
         .await;
-        let (sources, upstream) = match state {
+        let (sources, upstream, task_context) = match state {
             Ok(state) => state,
             Err(err) => {
                 warn!(
@@ -258,12 +265,16 @@ pub(crate) async fn unkeyed_dependency_inputs(
         };
         // Arguments and environment values may carry rendered secrets, and the key is
         // uploaded to remote caches, so only a digest of the entry goes in.
-        let entry = format!(
+        let mut entry = format!(
             "{:?}\t{}\t{}",
             crate::task::deps::task_key(dep),
             sources.as_deref().unwrap_or("none"),
             upstream.as_deref().unwrap_or("none")
         );
+        if let Some(task_context) = task_context {
+            entry.push('\t');
+            entry.push_str(&task_context);
+        }
         inputs.push(format!(
             "dependency-sources:blake3:{}",
             blake3::hash(entry.as_bytes()).to_hex()

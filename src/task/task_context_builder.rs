@@ -442,10 +442,10 @@ impl TaskContextBuilder {
         let is_monorepo_task = task_cf.project_root() != config.project_root;
 
         // Check if task runs in the current working directory
-        let task_runs_in_cwd = task
-            .dir(config)
-            .await?
-            .and_then(|dir| config.project_root.as_ref().map(|pr| dir == *pr))
+        let resolved_dir = task.dir(config).await?;
+        let task_runs_in_cwd = resolved_dir
+            .as_ref()
+            .and_then(|dir| config.project_root.as_ref().map(|pr| dir == pr))
             .unwrap_or(false);
 
         // Load task config files for monorepo tasks (reused for both vars and env resolution)
@@ -626,6 +626,10 @@ impl TaskContextBuilder {
         task_tera_ctx.insert("env", &env);
         task.insert_task_vars(config, &mut task_tera_ctx).await?;
         let task_env_directives = self.build_task_env_directives(task);
+        if !task_env_directives.is_empty() {
+            let task_ctx = task.task_context_with_dir(resolved_dir);
+            task_tera_ctx.insert("task", &task_ctx);
+        }
         let task_env_results = self
             .resolve_env_directives(config, &task_tera_ctx, &env, task_env_directives)
             .await?;
