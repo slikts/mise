@@ -112,6 +112,15 @@ struct SourceMetadatas {
     /// Whether `sources` matched any file. The task's own config files are
     /// always added to `files`, so `files` is not empty when this is false.
     matched_sources: bool,
+    /// Resolved local script file for a file task, reused to avoid redundant
+    /// template rendering or path resolution.
+    script: Option<PathBuf>,
+}
+
+struct ComputedSourceHash {
+    hash: String,
+    path: PathBuf,
+    script: Option<PathBuf>,
 }
 
 /// The files `sources` selects, without the files that define the task.
@@ -198,27 +207,29 @@ async fn collect_source_metadatas(task: &Task, config: &Arc<Config>) -> Result<S
     // its config source; a remote one has no local file and is skipped. It is not a config
     // source, which would also make trust checks read it. A `file` that fails to render
     // leaves the task to fail when it runs.
-    if let Ok(Some(script)) = task.file_path(config).await
+    let script = task.file_path(config).await.ok().flatten();
+    if let Some(script) = &script
         && let Ok(meta) = script.metadata()
         && meta.is_file()
-        && !source_metadatas.iter().any(|(p, _)| p == &script)
+        && !source_metadatas.iter().any(|(p, _)| p == script)
     {
-        source_metadatas.push((script, meta));
+        source_metadatas.push((script.clone(), meta));
     }
     Ok(SourceMetadatas {
         root,
         match_root: match_root_owned,
         files: source_metadatas,
         matched_sources,
+        script,
     })
 }
 
-/// Compute the current source hash for a task. Returns `(hash, hash_file_path)`
-/// or `None` if the task has no sources or no matching files were found.
+/// Compute the current source hash for a task, or `None` if the task has no
+/// sources or no matching files were found.
 async fn compute_source_hash(
     task: &Task,
     config: &Arc<Config>,
-) -> Result<Option<(String, PathBuf)>> {
+) -> Result<Option<ComputedSourceHash>> {
     if task.sources.is_empty() {
         return Ok(None);
     }
@@ -226,6 +237,7 @@ async fn compute_source_hash(
     let SourceMetadatas {
         root,
         files: source_metadatas,
+        script,
         ..
     } = collect_source_metadatas(task, config).await?;
     if source_metadatas.is_empty() {
@@ -243,7 +255,11 @@ async fn compute_source_hash(
         file_metadatas_to_hash(&source_metadatas)
     };
     let source_hash_path = sources_hash_path(task, &root, use_content_hash);
-    Ok(Some((source_hash, source_hash_path)))
+    Ok(Some(ComputedSourceHash {
+        hash: source_hash,
+        path: source_hash_path,
+        script,
+    }))
 }
 
 pub(crate) struct TaskCacheInputs {
@@ -331,6 +347,7 @@ pub(crate) async fn sources_are_fresh(
     task: &Task,
     config: &Arc<Config>,
     dependency_snapshot: Option<&str>,
+    run_shell: Option<&str>,
 ) -> Result<bool> {
     if task.sources.is_empty() {
         return Ok(false);
@@ -344,6 +361,7 @@ pub(crate) async fn sources_are_fresh(
             root,
             files: source_metadatas,
             matched_sources,
+            script,
             ..
         } = collect_source_metadatas(task, config).await?;
 
@@ -376,7 +394,10 @@ pub(crate) async fn sources_are_fresh(
                 return Ok(false);
             }
         }
-        if let Some(current) = task.task_context_fingerprint(config).await? {
+        if let Some(current) = task
+            .task_context_fingerprint(config, script.as_deref(), run_shell)
+            .await?
+        {
             let metadata_path = task_context_fingerprint_path(task, &root);
             if file::read_to_string(&metadata_path).ok().as_deref() != Some(current.as_str()) {
                 debug!(
@@ -508,6 +529,7 @@ pub(crate) async fn save_checksum(
     task: &Task,
     config: &Arc<Config>,
     dependency_snapshot: Option<&str>,
+    run_shell: Option<&str>,
 ) -> Result<()> {
     // Recorded even when a run has no sources left, so that the next set is compared with it.
     if task.tracks_upstream_sources() {
@@ -565,11 +587,13 @@ pub(crate) async fn save_checksum(
     // Persist the source hash now that the task has succeeded. Doing this here
     // rather than in sources_are_fresh ensures a failed run never advances the
     // baseline — the next invocation will detect a mismatch and re-run.
-    if let Some((hash, path)) = compute_source_hash(task, config).await? {
-        if let Some(dir) = path.parent() {
+    let mut script = None;
+    if let Some(computed) = compute_source_hash(task, config).await? {
+        script = computed.script;
+        if let Some(dir) = computed.path.parent() {
             file::create_dir_all(dir)?;
         }
-        file::write(&path, &hash)?;
+        file::write(&computed.path, &computed.hash)?;
     }
     // This run did all of the task's work.
     let _ = std::fs::remove_file(partial_run_path(task, &root));
@@ -596,7 +620,10 @@ pub(crate) async fn save_checksum(
         }
     }
     let metadata_path = task_context_fingerprint_path(task, &root);
-    match task.task_context_fingerprint(config).await? {
+    match task
+        .task_context_fingerprint(config, script.as_deref(), run_shell)
+        .await?
+    {
         Some(fingerprint) => {
             if let Some(dir) = metadata_path.parent() {
                 file::create_dir_all(dir)?;
@@ -742,7 +769,7 @@ fn dependencies_hash_path(task: &Task, root: &Path) -> PathBuf {
 }
 
 /// Path to the stored fingerprint of the resolved task metadata consumed by a
-/// task's own environment templates.
+/// task (via its own environment templates or directly as a Nusage handler).
 pub(super) fn task_context_fingerprint_path(task: &Task, root: &Path) -> PathBuf {
     dirs::STATE
         .join("task-sources")
@@ -876,23 +903,23 @@ mod tests {
         };
 
         // No stored task-context fingerprint yet -> stale even though output is newer.
-        assert!(!sources_are_fresh(&task, &config, None).await?);
+        assert!(!sources_are_fresh(&task, &config, None, None).await?);
 
-        save_checksum(&task, &config, None).await?;
-        assert!(sources_are_fresh(&task, &config, None).await?);
+        save_checksum(&task, &config, None, None).await?;
+        assert!(sources_are_fresh(&task, &config, None, None).await?);
 
         // Changing rendered metadata invalidates freshness without touching any files.
         task.description = "Render two".into();
-        assert!(!sources_are_fresh(&task, &config, None).await?);
+        assert!(!sources_are_fresh(&task, &config, None, None).await?);
         // Without save_checksum (e.g. a failed run), the baseline stays invalidated.
-        assert!(!sources_are_fresh(&task, &config, None).await?);
+        assert!(!sources_are_fresh(&task, &config, None, None).await?);
 
-        save_checksum(&task, &config, None).await?;
-        assert!(sources_are_fresh(&task, &config, None).await?);
+        save_checksum(&task, &config, None, None).await?;
+        assert!(sources_are_fresh(&task, &config, None, None).await?);
 
         // Reverting back to the earlier rendered metadata invalidates again.
         task.description = "Render one".into();
-        assert!(!sources_are_fresh(&task, &config, None).await?);
+        assert!(!sources_are_fresh(&task, &config, None, None).await?);
         Ok(())
     }
 
@@ -935,10 +962,10 @@ mod tests {
             )]),
             ..Default::default()
         };
-        save_checksum(&plain, &config, None).await?;
-        assert!(sources_are_fresh(&plain, &config, None).await?);
+        save_checksum(&plain, &config, None, None).await?;
+        assert!(sources_are_fresh(&plain, &config, None, None).await?);
         plain.description = "Render two".into();
-        assert!(sources_are_fresh(&plain, &config, None).await?);
+        assert!(sources_are_fresh(&plain, &config, None, None).await?);
 
         // Task consuming only `task.name` ignores changes to unconsumed `task.description`.
         let mut name_only = Task {
@@ -956,10 +983,10 @@ mod tests {
             )]),
             ..Default::default()
         };
-        save_checksum(&name_only, &config, None).await?;
-        assert!(sources_are_fresh(&name_only, &config, None).await?);
+        save_checksum(&name_only, &config, None, None).await?;
+        assert!(sources_are_fresh(&name_only, &config, None, None).await?);
         name_only.description = "Render two".into();
-        assert!(sources_are_fresh(&name_only, &config, None).await?);
+        assert!(sources_are_fresh(&name_only, &config, None, None).await?);
         Ok(())
     }
 }

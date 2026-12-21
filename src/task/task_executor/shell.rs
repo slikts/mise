@@ -374,7 +374,11 @@ fn shell_from_shebang(path: &Path) -> Option<Vec<String>> {
     let mut reader = BufReader::new(f);
     let mut first_line = String::new();
     reader.read_line(&mut first_line).ok()?;
-    let shebang = strip_utf8_bom(&first_line).strip_prefix("#!")?;
+    shebang_line_shell(&first_line)
+}
+
+pub(super) fn shebang_line_shell(first_line: &str) -> Option<Vec<String>> {
+    let shebang = strip_utf8_bom(first_line).strip_prefix("#!")?;
     let shebang = shebang.strip_prefix("/usr/bin/env -S").unwrap_or(shebang);
     let shebang = shebang.strip_prefix("/usr/bin/env").unwrap_or(shebang);
     let mut parts = shebang.split_whitespace();

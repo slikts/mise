@@ -111,6 +111,11 @@ struct CacheKeyMaterial<'a> {
     /// its entries stay apart from those made outside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     sandbox: Option<CacheSandboxKey>,
+    /// Present when the task runs an actual Nusage handler that receives
+    /// resolved structural task metadata directly, carrying only its stable
+    /// BLAKE3 fingerprint (never transient change or execution state).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_context: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -256,6 +261,8 @@ pub(crate) struct TaskCacheContext<'a> {
     pub(crate) dependency_keys: &'a [String],
     pub(crate) command_inputs: Vec<CommandInput>,
     pub(crate) sandbox: Option<CacheSandboxKey>,
+    pub(crate) task_file: Option<&'a Path>,
+    pub(crate) run_shell: Option<&'a str>,
     pub(crate) explain: bool,
     pub(crate) mode: TaskCacheMode,
 }
@@ -322,6 +329,8 @@ impl TaskArtifactCacheBuilder {
             dependency_keys,
             command_inputs,
             sandbox,
+            task_file,
+            run_shell,
             explain,
             mode,
         } = ctx;
@@ -388,6 +397,9 @@ impl TaskArtifactCacheBuilder {
         } else {
             Vec::new()
         };
+        let task_context = task
+            .nusage_task_context_fingerprint(config, task_file, run_shell)
+            .await?;
         let material = CacheKeyMaterial {
             format: TASK_ACTION_VERSION,
             kind: "task",
@@ -407,6 +419,7 @@ impl TaskArtifactCacheBuilder {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             sandbox,
+            task_context,
         };
         let encoded = canonical_json(&serde_json::to_value(&material)?)?;
         let key = hash::hash_blake3_to_str(std::str::from_utf8(&encoded)?);

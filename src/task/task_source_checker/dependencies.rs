@@ -249,7 +249,7 @@ pub(crate) async fn unkeyed_dependency_inputs(
             let root = task_cwd(dep, config).await?;
             let upstream = recorded_dependency_state(dep, &root)?
                 .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string());
-            let task_context = dep.task_context_fingerprint(config).await?;
+            let task_context = dep.task_context_fingerprint(config, None, None).await?;
             Ok::<_, eyre::Report>((sources, upstream, task_context))
         }
         .await;

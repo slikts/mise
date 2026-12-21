@@ -1,0 +1,90 @@
+# shellcheck shell=bash
+# Nusage handlers receive resolved task metadata directly even without any
+# `env` template, so rendered metadata changes must invalidate both source
+# freshness (--task-cache off) and artifact cache keys (--task-cache on),
+# including A/B/A restoration, without affecting unrelated non-Nusage tasks.
+require_cmd nu
+require_cmd nus
+require_cmd jq
+
+cat >report.nu <<'NU'
+#!/usr/bin/env nus
+#USAGE about "Write resolved task description to result"
+"run\n" | save --append calls
+$mise.task.description | save -f result
+NU
+chmod +x report.nu
+
+for dir in nocache cached; do
+  mkdir -p "$dir"
+  echo input >"$dir/input"
+  cat >"$dir/mise.toml" <<'TOML'
+[settings]
+experimental = true
+
+[tasks.report]
+file = "../report.nu"
+description = "Render {{ env.LABEL }}"
+sources = ["input"]
+outputs = ["result"]
+cache = { enabled = true }
+
+[tasks.plain]
+description = "Render {{ env.LABEL }}"
+sources = ["input"]
+outputs = ["plain.out"]
+cache = { enabled = true }
+run = 'echo run >>plain.calls; cat input >plain.out'
+TOML
+  touch -t 200101010000 "$dir/input" "$dir/mise.toml"
+done
+touch -t 200101010000 report.nu
+
+# With --task-cache off, an env-rendered description change prevents stale Nusage output.
+assert_succeed "LABEL=one mise -C nocache run --task-cache off report"
+assert "cat nocache/result" "Render one"
+assert "wc -l <nocache/calls | tr -d ' '" 1
+
+assert_succeed "LABEL=one mise -C nocache run --task-cache off report"
+assert "wc -l <nocache/calls | tr -d ' '" 1
+
+assert_succeed "LABEL=two mise -C nocache run --task-cache off report"
+assert "cat nocache/result" "Render two"
+assert "wc -l <nocache/calls | tr -d ' '" 2
+
+assert_succeed "LABEL=one mise -C nocache run --task-cache off report"
+assert "cat nocache/result" "Render one"
+assert "wc -l <nocache/calls | tr -d ' '" 3
+
+# Unrelated non-Nusage task without `task` in `env` stays fresh across description changes.
+assert_succeed "LABEL=one mise -C nocache run --task-cache off plain"
+assert "wc -l <nocache/plain.calls | tr -d ' '" 1
+assert_succeed "LABEL=two mise -C nocache run --task-cache off plain"
+assert "wc -l <nocache/plain.calls | tr -d ' '" 1
+
+# With --task-cache on, rendered metadata separates cache keys and supports A/B/A restore.
+assert_succeed "LABEL=one mise -C cached run --task-cache local-only report"
+assert "cat cached/result" "Render one"
+assert "wc -l <cached/calls | tr -d ' '" 1
+
+assert_succeed "LABEL=one mise -C cached run --task-cache local-only report"
+assert "wc -l <cached/calls | tr -d ' '" 1
+
+assert_succeed "LABEL=two mise -C cached run --task-cache local-only report"
+assert "cat cached/result" "Render two"
+assert "wc -l <cached/calls | tr -d ' '" 2
+
+# A/B/A restoration must hit the cached A entry instead of leaving stale B or rerunning.
+assert_contains "LABEL=one mise -C cached run --task-cache local-only report 2>&1" "restored outputs from cache"
+assert "cat cached/result" "Render one"
+assert "wc -l <cached/calls | tr -d ' '" 2
+
+# A subsequent A run is fresh against the restored outputs.
+assert_succeed "LABEL=one mise -C cached run --task-cache local-only report"
+assert "cat cached/result" "Render one"
+assert "wc -l <cached/calls | tr -d ' '" 2
+
+# Unrelated non-Nusage task keeps an identical cache key across description changes.
+LABEL=one mise -C cached run --dry-run --task-cache local-only --task-cache-explain-json plain >cached/plain-one.json
+LABEL=two mise -C cached run --dry-run --task-cache local-only --task-cache-explain-json plain >cached/plain-two.json
+assert_succeed "jq -e -s '.[0].cache_key == .[1].cache_key' cached/plain-one.json cached/plain-two.json"

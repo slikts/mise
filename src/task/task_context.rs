@@ -15,7 +15,7 @@ use mise_config::task::{Silent, TaskDaemons, TaskDep, TaskOutputs};
 use serde::Serialize;
 use serde::ser::SerializeMap;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A dependency selector retained in [`TaskContext`] with private arguments
@@ -288,13 +288,62 @@ impl Task {
         usage
     }
 
+    /// Determine whether and how this task consumes its resolved [`TaskContext`],
+    /// either through its own environment templates or directly as a Nusage
+    /// (`nus`) handler.
+    pub(crate) async fn task_context_usage(
+        &self,
+        config: &Arc<Config>,
+        task_file: Option<&Path>,
+        run_shell: Option<&str>,
+    ) -> Result<TaskContextUsage> {
+        let usage = self.env_task_context_usage();
+        if usage == TaskContextUsage::All {
+            return Ok(usage);
+        }
+        if crate::task::task_executor::task_runs_nusage(self, config, task_file, run_shell).await? {
+            return Ok(TaskContextUsage::All);
+        }
+        Ok(usage)
+    }
+
     /// Compute a structural metadata fingerprint for source freshness when this
-    /// task's own environment templates consume `task`, or `None` otherwise.
+    /// task consumes [`TaskContext`] (via its own environment templates or as a
+    /// Nusage handler), or `None` otherwise.
     pub(crate) async fn task_context_fingerprint(
         &self,
         config: &Arc<Config>,
+        task_file: Option<&Path>,
+        run_shell: Option<&str>,
     ) -> Result<Option<String>> {
-        let usage = self.env_task_context_usage();
+        let usage = self
+            .task_context_usage(config, task_file, run_shell)
+            .await?;
+        self.task_context_fingerprint_for_usage(config, &usage)
+            .await
+    }
+
+    /// Compute a structural metadata fingerprint for an actual Nusage handler's
+    /// artifact cache key, or `None` for unrelated tasks.
+    pub(crate) async fn nusage_task_context_fingerprint(
+        &self,
+        config: &Arc<Config>,
+        task_file: Option<&Path>,
+        run_shell: Option<&str>,
+    ) -> Result<Option<String>> {
+        if !crate::task::task_executor::task_runs_nusage(self, config, task_file, run_shell).await?
+        {
+            return Ok(None);
+        }
+        self.task_context_fingerprint_for_usage(config, &TaskContextUsage::All)
+            .await
+    }
+
+    async fn task_context_fingerprint_for_usage(
+        &self,
+        config: &Arc<Config>,
+        usage: &TaskContextUsage,
+    ) -> Result<Option<String>> {
         if usage.is_none() {
             return Ok(None);
         }
@@ -304,7 +353,7 @@ impl Task {
             None
         };
         let ctx = self.task_context_with_dir(dir);
-        Ok(ctx.fingerprint(&usage))
+        Ok(ctx.fingerprint(usage))
     }
 }
 

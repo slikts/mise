@@ -40,6 +40,7 @@ mod sandbox;
 mod shard;
 mod shell;
 
+pub(super) use exec::task_runs_nusage;
 pub(crate) use run_entries::{apply_run_entry_env, resolve_injected_tasks};
 use shard::set_shard_env;
 pub(super) use shell::inline_shell;
@@ -622,7 +623,13 @@ impl TaskExecutor {
             && !self.force
             && !sliced
             && !dependency_did_work
-            && sources_are_fresh(task, config, dependency_snapshot.as_deref()).await?
+            && sources_are_fresh(
+                task,
+                config,
+                dependency_snapshot.as_deref(),
+                self.shell.as_deref(),
+            )
+            .await?
         {
             if !self.quiet(Some(task)) {
                 self.eprint(task, &prefix, "sources up-to-date, skipping");
@@ -774,6 +781,8 @@ impl TaskExecutor {
                             dependency_keys: &dependency_keys,
                             command_inputs,
                             sandbox,
+                            task_file: task_file.as_deref(),
+                            run_shell: self.shell.as_deref(),
                             explain: self.task_cache_explain || self.task_cache_explain_json,
                             mode: self.task_cache,
                         })
@@ -801,8 +810,13 @@ impl TaskExecutor {
                             && !dependency_state.any_unkeyed_did_work
                             && cache.is_current()
                             && (task.outputs.is_no_files()
-                                || sources_are_fresh(task, config, dependency_snapshot.as_deref())
-                                    .await?)
+                                || sources_are_fresh(
+                                    task,
+                                    config,
+                                    dependency_snapshot.as_deref(),
+                                    self.shell.as_deref(),
+                                )
+                                .await?)
                         {
                             if !self.quiet(Some(task)) {
                                 self.eprint(task, &prefix, "sources up-to-date, skipping");
@@ -832,8 +846,13 @@ impl TaskExecutor {
                         && !self.force
                         && !dependency_state.any_unkeyed_did_work
                         && (task.outputs.is_no_files()
-                            || sources_are_fresh(task, config, dependency_snapshot.as_deref())
-                                .await?)
+                            || sources_are_fresh(
+                                task,
+                                config,
+                                dependency_snapshot.as_deref(),
+                                self.shell.as_deref(),
+                            )
+                            .await?)
                     {
                         cache.current_output().await
                     } else {
@@ -892,9 +911,13 @@ impl TaskExecutor {
                                         &prefix,
                                         &hit.output,
                                     );
-                                    if let Err(err) =
-                                        save_checksum(task, config, dependency_snapshot.as_deref())
-                                            .await
+                                    if let Err(err) = save_checksum(
+                                        task,
+                                        config,
+                                        dependency_snapshot.as_deref(),
+                                        self.shell.as_deref(),
+                                    )
+                                    .await
                                     {
                                         warn!(
                                             "task {} artifact cache checksum update failed: {err}",
@@ -1357,7 +1380,13 @@ impl TaskExecutor {
         // A dry run ran nothing, so it must not record that the task caught up with its
         // dependencies.
         if !parallel_script && !self.dry_run && !sliced {
-            save_checksum(task, config, dependency_snapshot.as_deref()).await?;
+            save_checksum(
+                task,
+                config,
+                dependency_snapshot.as_deref(),
+                self.shell.as_deref(),
+            )
+            .await?;
         }
         // A raw or interactive run stores no artifact, but its key still identifies the
         // outputs it produced, so dependents include it in their own keys.
