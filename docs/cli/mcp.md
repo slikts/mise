@@ -20,6 +20,16 @@ Resources (JSON):
 - mise://tasks: task definitions, including monorepo subproject tasks
 - mise://env: environment variables
 - mise://config: loaded config files and the project root
+- mise://task?name=NAME: one task, as `mise tasks info --json NAME` prints it
+- mise://plan?name=NAME&args=ARG: `mise tasks plan --json NAME -- ARG`
+  (experimental; repeat args for each argument)
+- mise://history: per-task run summaries, as `mise tasks history --summary`
+- mise://watch: the files and patterns the loaded config depends on
+- mise://env-sources: the file that sets each config environment variable
+- mise://settings: `mise settings ls --all --json-extended`
+- mise://usage: mise's usage spec, as KDL text
+
+task and plan take a name exactly as mise://tasks lists it.
 
 Environment resources contain real values, including secrets.
 

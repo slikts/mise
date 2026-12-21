@@ -2,7 +2,7 @@ use eyre::Result;
 
 mod add;
 mod get;
-mod ls;
+pub(super) mod ls;
 mod set;
 mod unset;
 

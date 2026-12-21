@@ -80,6 +80,36 @@ impl SettingsLs {
         if self.complete {
             return self.complete();
         }
+        let rows = self.rows()?;
+        if self.json {
+            self.print_json(rows)?;
+        } else if self.json_extended {
+            let table = Self::json_extended(rows);
+            miseprintln!("{}", serde_json::to_string_pretty(&table)?);
+        } else if self.toml {
+            self.print_toml(rows)?;
+        } else {
+            let mut table = Table::new(rows);
+            table::print(&mut table, false)?;
+        }
+        Ok(())
+    }
+
+    /// What `mise settings ls --all --json-extended` prints, which `mise mcp` also serves.
+    pub(crate) fn all_json_extended() -> Result<serde_json::Value> {
+        let ls = Self {
+            setting: None,
+            all: true,
+            json: false,
+            local: false,
+            toml: false,
+            complete: false,
+            json_extended: true,
+        };
+        Ok(Self::json_extended(ls.rows()?))
+    }
+
+    fn rows(&self) -> Result<Vec<Row>> {
         let mut rows: Vec<Row> = if self.local {
             let source = config::local_toml_config_path();
             let partial = Settings::parse_settings_file(&source).unwrap_or_default();
@@ -114,17 +144,7 @@ impl SettingsLs {
         for k in Settings::hidden_configs() {
             rows.retain(|r| &r.key != k || r.key.starts_with(&format!("{k}.")));
         }
-        if self.json {
-            self.print_json(rows)?;
-        } else if self.json_extended {
-            self.print_json_extended(rows)?;
-        } else if self.toml {
-            self.print_toml(rows)?;
-        } else {
-            let mut table = Table::new(rows);
-            table::print(&mut table, false)?;
-        }
-        Ok(())
+        Ok(rows)
     }
 
     fn complete(&self) -> Result<()> {
@@ -147,7 +167,7 @@ impl SettingsLs {
         Ok(())
     }
 
-    fn print_json_extended(&self, rows: Vec<Row>) -> Result<()> {
+    fn json_extended(rows: Vec<Row>) -> serde_json::Value {
         let mut table = serde_json::Map::new();
         for row in rows {
             let mut entry = serde_json::Map::new();
@@ -164,8 +184,7 @@ impl SettingsLs {
             }
             insert_json_value(&mut table, &row.path, entry.into());
         }
-        miseprintln!("{}", serde_json::to_string_pretty(&table)?);
-        Ok(())
+        table.into()
     }
 
     fn print_toml(&self, rows: Vec<Row>) -> Result<()> {

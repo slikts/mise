@@ -58,7 +58,8 @@ Connect the server only to a project and a client you trust.
   the trust prompt. If the project's config needs trust, for example because
   it has `[env]`, templates or tool options, reads fail with
   a `Failed to load config` error that says the config files are not trusted,
-  until you run `mise trust` in the project.
+  until you run `mise trust` in the project. `MISE_YES` does not answer that
+  prompt for a client.
 - `run_task` runs the project's commands with your account's access, and
   `install_tool` installs tools. Unlike `mise run` and `mise install` in a
   terminal, neither trusts the project for you: both refuse a project whose
@@ -83,18 +84,26 @@ tasks and config files.
 
 ## Resources {#available-resources}
 
-Resources return JSON text. The server loads the project's configuration once
-and keeps it until it exits, so after you edit `mise.toml` or task files,
-restart the server from your client to refresh the resources. `run_task` starts
-a new `mise run` each time and always uses the current files.
+Resources return JSON text, except `mise://usage`, which is KDL. The server
+loads the project's configuration once and keeps it until it exits, so after
+you edit `mise.toml` or task files, restart the server from your client to
+refresh the resources. `run_task` starts a new `mise run` each time and always
+uses the current files.
 
-| URI                                  | Contents                                                                                                                                                                                                                                       |
-| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise://tools`                       | Active tool versions, requested versions, install paths, whether each is installed, and the config file that requested it.                                                                                                                     |
-| `mise://tools?include_inactive=true` | Active tools plus other installed versions.                                                                                                                                                                                                    |
-| `mise://tasks`                       | Task definitions, including monorepo subproject tasks: commands, descriptions, dependencies, source files and options. The `env` field lists the task's environment directives as written, such as `"NODE_ENV=test"`, without evaluating them. |
-| `mise://env`                         | Resolved environment variable names and values.                                                                                                                                                                                                |
-| `mise://config`                      | Active config file paths and the project root. It does not include settings.                                                                                                                                                                   |
+| URI                                  | Contents                                                                                                                                                                                                                                                                                                      |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise://tools`                       | Active tool versions, requested versions, install paths, whether each is installed, and the config file that requested it.                                                                                                                                                                                    |
+| `mise://tools?include_inactive=true` | Active tools plus other installed versions.                                                                                                                                                                                                                                                                   |
+| `mise://tasks`                       | Task definitions, including monorepo subproject tasks: commands, descriptions, dependencies, source files and options. The `env` field lists the task's environment directives as written, such as `"NODE_ENV=test"`, without evaluating them.                                                                |
+| `mise://env`                         | Resolved environment variable names and values.                                                                                                                                                                                                                                                               |
+| `mise://config`                      | Active config file paths and the project root. It does not include settings.                                                                                                                                                                                                                                  |
+| `mise://task?name=NAME`              | One task, as `mise tasks info --json NAME` prints it: dependencies with their arguments, inherited properties, config sources, the parsed usage spec and a history summary. `NAME` is a name exactly as `mise://tasks` lists it, such as `//web:build` or `build.nu`; aliases and patterns are not looked up. |
+| `mise://plan?name=NAME&args=ARG`     | What `mise tasks plan --json NAME -- ARG` prints, without running a task. Repeat `args` for each argument; each is passed as if it followed `--`, so `args=%3A%3A%3A` is a literal `:::`. Experimental.                                                                                                       |
+| `mise://history`                     | `mise tasks history --summary --json`: runs, failures and durations per task, without the arguments of individual runs.                                                                                                                                                                                       |
+| `mise://watch`                       | The config files, env files and `watch_files` patterns the loaded config depends on, with globs unexpanded.                                                                                                                                                                                                   |
+| `mise://env-sources`                 | The file that sets each config environment variable, without its value. Variables that tools set are not included.                                                                                                                                                                                            |
+| `mise://settings`                    | `mise settings ls --all --json-extended`: settings with their types, descriptions and the file that sets each. It lists what a file declares, so use `mise settings get` for a value an environment variable overrides.                                                                                       |
+| `mise://usage`                       | mise's usage spec, as `mise usage` prints it.                                                                                                                                                                                                                                                                 |
 
 Reading `mise://tools` resolves each version request, which can fetch version
 lists over the network when no installed version matches. A trimmed example:

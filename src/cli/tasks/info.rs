@@ -29,7 +29,7 @@ use crate::ui::info;
         help = r###"Get the full structured task definition"###
     )
 )]
-pub(super) struct TasksInfo {
+pub(crate) struct TasksInfo {
     /// Name of the task to get information about
     #[usage(verbatim_doc_comment)]
     pub task: String,
@@ -45,17 +45,11 @@ impl TasksInfo {
         let task = find_task(&config, &self.task).await?;
 
         if let Some(task) = task {
-            // Resolve remote task files before displaying task info
-            let mut tasks = vec![task.clone()];
-            // always pass no_cache=false as the command doesn't take no-cache argument
-            // MISE_TASK_REMOTE_NO_CACHE env var is still respected if set
-            TaskFetcher::for_inspection(false)
-                .fetch_tasks(&config, &mut tasks)
-                .await?;
-            let task = &tasks[0];
+            let task = &fetched(&config, task).await?;
 
             if self.json {
-                self.display_json(&config, task).await?;
+                let o = Self::definition(&config, task).await?;
+                miseprintln!("{}", serde_json::to_string_pretty(&o)?);
             } else {
                 self.display(&config, task).await?;
             }
@@ -162,7 +156,8 @@ impl TasksInfo {
         Ok(())
     }
 
-    async fn display_json(&self, config: &Arc<Config>, task: &Task) -> Result<()> {
+    /// The full definition `--json` prints, which `mise mcp` also serves.
+    pub(crate) async fn definition(config: &Arc<Config>, task: &Task) -> Result<serde_json::Value> {
         let spec = usage_spec(config, task).await?;
         let resolved_dir = task
             .dir(config)
@@ -215,9 +210,19 @@ impl TasksInfo {
             "usage_spec": spec,
             "history": history,
         });
-        miseprintln!("{}", serde_json::to_string_pretty(&o)?);
-        Ok(())
+        Ok(o)
     }
+}
+
+/// `task` with its remote task files resolved, as it is shown.
+pub(crate) async fn fetched(config: &Arc<Config>, task: Task) -> Result<Task> {
+    let mut tasks = vec![task];
+    // always pass no_cache=false as the command doesn't take no-cache argument
+    // MISE_TASK_REMOTE_NO_CACHE env var is still respected if set
+    TaskFetcher::for_inspection(false)
+        .fetch_tasks(config, &mut tasks)
+        .await?;
+    Ok(tasks.remove(0))
 }
 
 /// A `git::` file left unfetched (experimental is off) can't be read, so its usage comes from

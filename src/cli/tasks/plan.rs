@@ -6,9 +6,9 @@ use itertools::Itertools;
 use crate::cli::unescape_task_args;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
-use crate::task::TaskEdgeKind;
 use crate::task::task_list::{GlobalTasks, get_task_lists};
 use crate::task::task_plan::{NO_COMMANDS, OutputsKind, PlannedTask, TaskPlan};
+use crate::task::{Task, TaskEdgeKind};
 
 /// [experimental] Show what `mise run` would do for a task, without running it
 ///
@@ -41,7 +41,7 @@ use crate::task::task_plan::{NO_COMMANDS, OutputsKind, PlannedTask, TaskPlan};
     example("mise tasks plan lint ::: test", help = "Plan a run of two tasks"),
     unknown_flags = "value"
 )]
-pub(super) struct TasksPlan {
+pub(crate) struct TasksPlan {
     /// Task to plan; separate several tasks with `:::`
     #[usage(double_dash = "automatic")]
     pub task: String,
@@ -98,6 +98,27 @@ impl TasksPlan {
             task.trailing_args = args_last.clone();
         }
         TaskPlan::build(config, roots, skip_deps).await
+    }
+
+    /// The plan of `mise tasks plan <task> -- <args>` for a task already looked up, which is how
+    /// `mise mcp` plans a task it found by its exact name.
+    pub(crate) async fn plan_task(
+        config: &Arc<Config>,
+        mut task: Task,
+        args: Vec<String>,
+    ) -> Result<TaskPlan> {
+        Settings::get().ensure_experimental("mise tasks plan")?;
+        // As `get_task_lists` starts a task under `task.skip_depends`.
+        let skip_deps = Settings::get().task.skip_depends;
+        if skip_deps {
+            task.depends.clear();
+            task.depends_post.clear();
+            task.wait_for.clear();
+        }
+        task.trailing_args = args.clone();
+        task.args = args;
+        let plan = TaskPlan::build(config, vec![task], skip_deps);
+        Box::pin(crate::tera::without_exec(NO_COMMANDS, plan)).await
     }
 }
 
