@@ -7,6 +7,8 @@ on:
   pull_request:
     # Stacked PRs need the same platform checks before their base reaches main.
     branches: ["main", "codex/**"]
+    # Converting back to draft cancels the previous run in the same concurrency group.
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   workflow_dispatch:
   workflow_call:
     secrets:
@@ -27,7 +29,10 @@ permissions: {}
 
 jobs:
   trusted:
-    if: ${{ (github.actor == 'jdx' || github.actor == 'mise-en-dev') && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev'))) }}
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      ((github.actor == 'jdx' || github.actor == 'mise-en-dev') &&
+        (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.user.login == 'jdx' || github.event.pull_request.user.login == 'mise-en-dev'))))
     permissions:
       contents: read
       actions: read
@@ -40,7 +45,10 @@ jobs:
       MISE_VERSIONS_API_SECRET: ${{ secrets.MISE_VERSIONS_API_SECRET }}
 
   untrusted:
-    if: ${{ (github.actor != 'jdx' && github.actor != 'mise-en-dev') || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev'))) }}
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      ((github.actor != 'jdx' && github.actor != 'mise-en-dev') ||
+        (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev'))))
     permissions:
       contents: read
       actions: read
@@ -50,7 +58,9 @@ jobs:
 
   test-ci:
     name: test-ci
-    if: ${{ always() && !cancelled() && needs.trusted.result != 'cancelled' && needs.untrusted.result != 'cancelled' }}
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      (always() && !cancelled() && needs.trusted.result != 'cancelled' && needs.untrusted.result != 'cancelled')
     permissions: {}
     needs: [trusted, untrusted]
     runs-on: ubuntu-latest

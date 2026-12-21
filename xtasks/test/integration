@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+#MISE description="Run the integration test targets in tests/"
+# test:unit runs these targets with the rest of the workspace for every change
+# outside tests/, so this task owns only the changes inside it.
+#MISE sources=["tests/**"]
+#MISE outputs=[]
+set -euo pipefail
+
+# Under `mise run --affected`, a change confined to top-level tests/<name>.rs
+# files runs only those targets. Anything else in tests/, such as a shared
+# module or a deleted target, runs them all. The working tree counts when the
+# head is checked out, as it does for `--affected`; counting it when
+# `--affected-committed` left it out only runs more targets.
+targets=()
+if [[ ${MISE_AFFECTED:-} == 1 ]]; then
+	changed=$(git diff --name-status --no-renames "$MISE_AFFECTED_BASE...$MISE_AFFECTED_HEAD" -- tests)
+	if [[ $(git rev-parse "$MISE_AFFECTED_HEAD^{commit}") == $(git rev-parse HEAD) ]]; then
+		changed+=$'\n'$(git diff --name-status --no-renames HEAD -- tests)
+		changed+=$'\n'$(git ls-files --others --exclude-standard -- tests | sed 's/^/A\t/')
+	fi
+	while IFS=$'\t' read -r status path; do
+		[[ -z $status ]] && continue
+		if [[ $status != D && $path =~ ^tests/([^/]+)\.rs$ ]]; then
+			targets+=(--test "${BASH_REMATCH[1]}")
+		else
+			targets=()
+			break
+		fi
+	done < <(sort -u <<<"$changed")
+fi
+if [[ ${#targets[@]} -eq 0 ]]; then
+	targets=(--test '*')
+fi
+
+exec cargo test --all-features -p mise "${targets[@]}" "$@"

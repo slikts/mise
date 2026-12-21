@@ -280,6 +280,12 @@ Check that each workspace crate compiles on its own
 
 Run end-to-end tests
 
+## `test:integration`
+
+- **Usage:** `test:integration`
+
+Run the integration test targets in tests/
+
 ## `test:perf`
 
 - Depends: test:build-perf-workspace

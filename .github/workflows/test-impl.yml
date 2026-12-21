@@ -43,7 +43,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      # 'true' runs the build, unit and e2e jobs on every platform.
       full-ci: ${{ steps.classify.outputs.full-ci }}
+      # 'true' runs the integration job.
+      integration: ${{ steps.classify.outputs.integration }}
       deps-changed: ${{ steps.deps.outputs.deps-changed }}
       # 'true' runs the Windows jobs on the self-hosted pool, anything else on windows-latest.
       windows-self-hosted: ${{ steps.self-hosted-queue.outputs.windows-self-hosted || steps.windows-runner.outputs.windows-self-hosted }}
@@ -57,30 +60,6 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
-      - name: Classify changes
-        id: classify
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          echo "full-ci=true" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            exit 0
-          fi
-
-          changed=0
-          while IFS= read -r path; do
-            changed=1
-            case "$path" in
-              docs/* | *.md) ;;
-              *) exit 0 ;;
-            esac
-          done < <(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
-
-          if [ "$changed" -eq 1 ]; then
-            echo "full-ci=false" >> "$GITHUB_OUTPUT"
-          fi
-
       # The RustSec advisory DB changes on its own, so `cargo deny check
       # advisories` only blocks a PR that changes the dependency graph. The
       # daily deny-advisories workflow reports new advisories otherwise.
@@ -234,6 +213,45 @@ jobs:
               echo "The oldest job queued for $label has waited $shown (<= ${MAX_WAIT_MINUTES}m): using the self-hosted runners"
             fi
           done
+
+      # A pull request runs the checks that `mise run --affected` selects from the
+      # `sources` of the test tasks, as it does locally: the platform jobs for
+      # test:unit-ci or test:e2e, the integration job for test:integration. Other
+      # events, and a selection that fails, run everything. This loads the pull
+      # request's mise config, so it runs last, without tokens.
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        if: github.event_name == 'pull_request'
+        with:
+          version: 2026.12.14
+          install: false
+          cache: false
+      - name: Select affected checks
+        id: classify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_TOKEN: ""
+          MISE_GITHUB_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          MISE_TASK_RUN_AUTO_INSTALL: "0"
+        run: |
+          full_ci=true
+          integration=true
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            # The platform jobs run every integration target.
+            integration=false
+          elif selection=$(mise run --affected --affected-committed \
+            --affected-base "$BASE_SHA" --affected-head "$HEAD_SHA" --affected-json \
+            test:unit-ci ::: test:e2e ::: test:integration) &&
+            tasks=$(jq -r '.tasks[].name' <<<"$selection"); then
+            echo "Affected: ${tasks//$'\n'/ }"
+            grep -qxE 'test:unit-ci|test:e2e' <<<"$tasks" || full_ci=false
+            grep -qx 'test:integration' <<<"$tasks" || integration=false
+          else
+            echo "::warning::mise could not select the affected checks; running all of them"
+          fi
+          echo "full-ci=$full_ci" >> "$GITHUB_OUTPUT"
+          echo "integration=$integration" >> "$GITHUB_OUTPUT"
 
   build-ubuntu:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu' }}
@@ -699,6 +717,58 @@ jobs:
       - name: Converge a complete Linux host over SSH
         run: scripts/test-bootstrap-linux-host.sh target/debug/mise
 
+  # The Cargo integration targets in tests/ that a pull request changes. A change
+  # anywhere else runs them all in unit-macos and windows-unit.
+  integration:
+    permissions:
+      contents: read
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu' }}
+    timeout-minutes: 60
+    needs: [classify-changes]
+    if: needs.classify-changes.outputs.integration == 'true'
+    env:
+      MBX_DISABLE: "0"
+      MBX_TARGET_VIEWS: "0"
+      # The mbx from mr-boxington-action, as in unit-macos.
+      MISE_DISABLE_TOOLS: mr-boxington
+      MISE_TASK_RUN_AUTO_INSTALL: "0"
+    steps:
+      # The task compares the pull request's commits to pick the targets.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      # Reads the objects build-ubuntu saved from main.
+      - name: Cache mbx objects and Cargo downloads on Namespace
+        if: inputs.trusted
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
+        with:
+          path: |
+            ~/.cache/mbx
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/.global-cache
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
+        with:
+          backend: ${{ inputs.trusted && 'local' || 'github' }}
+          cache-generation: build-ubuntu-v2
+          empty-volume-fallback: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          version: 2026.12.14
+          install: false
+          cache: false
+      - name: Run the affected integration targets
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          mise run --affected --affected-committed
+          --affected-base "$BASE_SHA" --affected-head "$HEAD_SHA"
+          test:integration
+
   windows-unit:
     runs-on: ${{ needs.classify-changes.outputs.windows-self-hosted == 'true' && fromJSON('["self-hosted", "jdx-win-trusted-v1"]') || 'windows-latest' }}
     timeout-minutes: 60
@@ -829,6 +899,7 @@ jobs:
       - lint
       - e2e
       - bootstrap-linux-host
+      - integration
       - windows-unit
       - windows-lint
       - windows-e2e
@@ -848,6 +919,15 @@ jobs:
           fi
           if [ "${{ needs.lint.result }}" != "success" ]; then
             echo "lint failed or was skipped"
+            exit 1
+          fi
+          if [ "${{ needs.classify-changes.outputs.integration }}" == "true" ]; then
+            if [ "${{ needs.integration.result }}" != "success" ]; then
+              echo "integration failed or was skipped"
+              exit 1
+            fi
+          elif [ "${{ needs.integration.result }}" != "skipped" ]; then
+            echo "integration should be skipped"
             exit 1
           fi
 
@@ -895,7 +975,7 @@ jobs:
               "${{ needs.windows-lint.result }}" \
               "${{ needs.windows-e2e.result }}"; do
               if [ "$result" != "skipped" ]; then
-                echo "docs-only jobs should be skipped"
+                echo "jobs that no affected check selects should be skipped"
                 exit 1
               fi
             done

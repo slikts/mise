@@ -152,6 +152,7 @@ is defined. Tasks come from `tasks.toml`, file tasks under `xtasks/`, and the
 | `mise run lint-fix`           | `fix`, `format` | Applies hk's fixes                                                   |
 | `mise run test:unit`          |                 | `cargo test --all-features --workspace`                              |
 | `mise run test:e2e <pattern>` | `e`, `e2e`      | Builds, then runs the [E2E tests](#e2e-tests) you select             |
+| `mise run test:integration`   |                 | The Cargo integration targets in `tests/`                            |
 | `mise run test:crates-standalone` |             | `cargo check` on each workspace crate by itself, as crates.io builds it |
 | `mise run test:registry-add-bins` |             | Tests how the release adds top-level `bins` to the published registry files |
 | `mise run snapshots`          |                 | Accepts changed insta snapshots and deletes unreferenced ones        |
@@ -165,6 +166,20 @@ is defined. Tasks come from `tasks.toml`, file tasks under `xtasks/`, and the
 which is every E2E test except the `*_slow` ones. `mise run ci` runs
 `lint-fix`, `build`, and `test`, which is not what CI runs.
 `mise run release-plz` refuses to run outside GitHub Actions.
+
+Each test task declares the files it reads as `sources`, so
+[`mise run --affected`](/tasks/running-tasks.html#affected-tasks) runs only
+the ones your branch affects:
+
+```sh
+mise run --affected --affected-base origin/main test:unit ::: test:e2e ::: test:integration
+```
+
+A change confined to `tests/` runs only `test:integration`, and only the
+targets that changed. Any other change runs the unit tests, which run every
+integration target too, and a change to what the binary is built from also
+runs the E2E tests. CI makes the same selection for a pull request once it
+is ready for review; a draft runs no tests.
 
 ## Linting and formatting {#linting-and-formatting}
 
