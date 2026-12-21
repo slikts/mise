@@ -6,6 +6,7 @@ use crate::sandbox::SandboxConfig;
 use crate::task::TaskArtifactCache;
 use crate::task::task_cache::CommandInput;
 use crate::task::task_cache_sandbox::{self, SandboxUse};
+use crate::task::task_changes::TaskChanges;
 use crate::task::task_lock;
 use crate::task::task_output::{TaskOutput, trunc};
 use crate::task::task_script_parser::{EnvWords, resolve_env};
@@ -303,7 +304,21 @@ fn nusage_task_context_object(
     Ok(task_obj)
 }
 
-/// Deliver resolved task metadata to an actual
+/// Attach transient invocation change evidence onto a Nusage `$mise.task`
+/// object, writing an explicit JSON `null` when no comparison is available.
+fn attach_nusage_task_changes(
+    task_obj: &mut serde_json::Map<String, serde_json::Value>,
+    changes: Option<&TaskChanges>,
+) -> Result<()> {
+    let value = match changes {
+        Some(changes) => serde_json::to_value(changes)?,
+        None => serde_json::Value::Null,
+    };
+    task_obj.insert("changes".to_string(), value);
+    Ok(())
+}
+
+/// Deliver resolved task metadata (and transient change evidence) to an actual
 /// Nusage handler through the existing `NUS_MISE` / `NUS_MISE_VARS` protocol.
 ///
 /// Preserves non-task fields from an existing valid JSON `NUS_MISE` object and
@@ -739,7 +754,12 @@ impl TaskExecutor {
             on_host,
             on_spawn,
             retry,
+            changes,
         } = ctx;
+
+        if let Some(changes) = changes {
+            trace!("task {} invocation changes: {:?}", task.name, changes);
+        }
 
         let sandbox_tmp = sandbox_tmp.filter(|_| !on_host).map(|dir| dir.path());
         #[cfg(not(windows))]
@@ -848,9 +868,10 @@ impl TaskExecutor {
             } else {
                 task.task_context(&config).await?
             };
-            let task_obj = nusage_task_context_object(&task_ctx, |key| {
+            let mut task_obj = nusage_task_context_object(&task_ctx, |key| {
                 child_env_value(env, env_remove, deny_env, key).is_some()
             })?;
+            attach_nusage_task_changes(&mut task_obj, changes)?;
             let mut e = env.clone();
             let mut r = env_remove.clone();
             apply_nusage_task_env(&mut e, &mut r, deny_env, task_obj)?;
@@ -1538,7 +1559,9 @@ mod tests {
     }
 
     #[test]
-    fn nusage_task_env_preserves_legacy_replaces_stale_task_metadata() {
+    fn nusage_task_env_preserves_legacy_replaces_stale_task_and_attaches_changes() {
+        use crate::task::task_changes::{TaskOutputChanges, TaskSourceChanges};
+
         let task = Task {
             name: "record".into(),
             display_name: "record".into(),
@@ -1549,7 +1572,10 @@ mod tests {
         let ctx = task.task_context_with_dir(None);
         let no_host = |_: &str| None;
 
-        let obj = nusage_task_context_object(&ctx, |k| k == "MISE_TASK_NAME").unwrap();
+        // Cold native run without legacy exports gets NUS_MISE with explicit null changes
+        // and default empty NUS_MISE_VARS.
+        let mut obj = nusage_task_context_object(&ctx, |k| k == "MISE_TASK_NAME").unwrap();
+        attach_nusage_task_changes(&mut obj, None).unwrap();
         let mut env = BTreeMap::new();
         let mut env_remove =
             BTreeSet::from([NUS_MISE_ENV.to_string(), NUS_MISE_VARS_ENV.to_string()]);
@@ -1560,9 +1586,22 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&env[NUS_MISE_ENV]).unwrap();
         assert_eq!(parsed["task"]["description"], "Fresh child");
         assert_eq!(parsed["task"]["tags"], serde_json::json!(["child"]));
+        assert!(parsed["task"].as_object().unwrap().contains_key("changes"));
+        assert!(parsed["task"]["changes"].is_null());
 
-        // Legacy NUS_MISE + NUS_MISE_VARS keep non-task fields and vars while replacing stale metadata.
-        let obj = nusage_task_context_object(&ctx, |k| k == "MISE_TASK_NAME").unwrap();
+        // Legacy NUS_MISE + NUS_MISE_VARS keep non-task fields and vars while replacing stale
+        // task metadata and attaching exact transient changes.
+        let changes = TaskChanges {
+            sources: TaskSourceChanges {
+                added: vec![],
+                modified: vec!["src/value".into()],
+                removed: vec!["src/spare".into()],
+            },
+            outputs: TaskOutputChanges { missing: vec![] },
+            environment: vec!["MODE".into()],
+        };
+        let mut obj = nusage_task_context_object(&ctx, |k| k == "MISE_TASK_NAME").unwrap();
+        attach_nusage_task_changes(&mut obj, Some(&changes)).unwrap();
         let mut legacy_env = BTreeMap::from([
             (
                 NUS_MISE_ENV.to_string(),
@@ -1583,6 +1622,10 @@ mod tests {
         assert_eq!(parsed["mise_env"], serde_json::json!(["dev"]));
         assert_eq!(parsed["task"]["description"], "Fresh child");
         assert_eq!(parsed["task"]["tags"], serde_json::json!(["child"]));
+        assert_eq!(
+            parsed["task"]["changes"],
+            serde_json::to_value(&changes).unwrap()
+        );
 
         // Malformed user-supplied NUS_MISE is left untouched for Nusage to reject.
         let mut malformed_env = BTreeMap::from([(NUS_MISE_ENV.to_string(), "not-json".into())]);

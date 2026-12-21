@@ -9,6 +9,7 @@ use crate::task::task_cache_store::{
     LocalTaskCacheStore, RemoteTaskCacheConfig, TASK_CACHE_STORE_VERSION, TaskCacheStore,
     compose_task_cache_stores,
 };
+use crate::task::task_changes::{self, TaskChanges, TaskInvocationChanges};
 use crate::task::task_source_checker::{
     DirPruner, TaskCacheInputs, build_output_matcher, expand_enumeration_patterns,
     glob_has_entries, glob_walk_pruned, is_output, output_glob_patterns, symlink_walk_error_path,
@@ -207,6 +208,7 @@ pub struct TaskArtifactCache {
     key: String,
     action: Vec<u8>,
     explanation: Option<TaskCacheKeyExplanation>,
+    invocation_changes: TaskInvocationChanges,
     state_path: PathBuf,
     limits: TaskCacheLimits,
     /// Absolute paths of the sources hashed into the key, with their content
@@ -243,6 +245,7 @@ pub(crate) struct TaskCacheKeyExplanation {
     tool_count: usize,
     os: &'static str,
     arch: &'static str,
+    changes: Option<TaskChanges>,
 }
 
 pub(crate) struct TaskArtifactCacheBuilder {
@@ -344,14 +347,9 @@ impl TaskArtifactCacheBuilder {
         // arg values enter it only as digests. Args can carry them too: dep
         // args are rendered from templates such as `{{env.TOKEN}}`, and CLI
         // args are whatever the user passed.
-        let mut environment = declared_env
-            .iter()
-            .map(|(key, _)| (key.clone(), env_value_digest(resolved_env, key)))
-            .collect::<BTreeMap<_, _>>();
-        let cache_config = task.cache.as_ref().expect("cache must be configured");
-        for key in &cache_config.env {
-            environment.insert(key.clone(), env_value_digest(resolved_env, key));
-        }
+        let environment = task_changes::environment_digests(task, resolved_env, declared_env);
+        let invocation_changes =
+            task_changes::from_cache_inputs(task, &root, &inputs, environment.clone());
         let vars: BTreeMap<String, String> = task
             .tera_ctx(config)
             .await?
@@ -441,6 +439,7 @@ impl TaskArtifactCacheBuilder {
                 tool_count: material.tools.len(),
                 os: material.os,
                 arch: material.arch,
+                changes: invocation_changes.changes().cloned(),
             })
         } else {
             None
@@ -502,6 +501,7 @@ impl TaskArtifactCacheBuilder {
             key,
             action: encoded,
             explanation,
+            invocation_changes,
             state_path,
             limits,
             source_files,
@@ -557,10 +557,6 @@ fn value_digest(value: &str) -> String {
     format!("blake3:{}", hash::hash_blake3_to_str(value))
 }
 
-fn env_value_digest(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
-    env.get(key).map(|value| value_digest(value))
-}
-
 pub(super) fn canonical_json(value: &serde_json::Value) -> Result<Vec<u8>> {
     fn write(value: &serde_json::Value, output: &mut Vec<u8>) -> Result<()> {
         match value {
@@ -612,6 +608,18 @@ impl TaskArtifactCache {
 
     pub(crate) fn explanation(&self) -> Option<&TaskCacheKeyExplanation> {
         self.explanation.as_ref()
+    }
+
+    pub fn changes(&self) -> Option<&TaskChanges> {
+        self.invocation_changes.changes()
+    }
+
+    pub(crate) fn invocation_changes(&self) -> &TaskInvocationChanges {
+        &self.invocation_changes
+    }
+
+    pub(crate) fn save_changes_baseline(&self, task: &Task) -> Result<()> {
+        self.invocation_changes.save_baseline(task)
     }
 
     /// Returns a source that was modified, replaced, removed or newly selected
@@ -1543,6 +1551,47 @@ impl TaskCacheKeyExplanation {
         lines.extend(self.vars.iter().map(|name| format!("  variable: {name}")));
         lines.push(format!("  tools: {} resolved versions", self.tool_count));
         lines.push(format!("  platform: {}-{}", self.os, self.arch));
+        match &self.changes {
+            None => lines.push("  changes: unavailable".to_string()),
+            Some(changes) if changes.is_empty() => lines.push("  changes: none".to_string()),
+            Some(changes) => {
+                lines.push("  changes:".to_string());
+                lines.extend(
+                    changes
+                        .sources
+                        .added
+                        .iter()
+                        .map(|path| format!("    added source: {}", display_cache_text(path))),
+                );
+                lines.extend(
+                    changes
+                        .sources
+                        .modified
+                        .iter()
+                        .map(|path| format!("    modified source: {}", display_cache_text(path))),
+                );
+                lines.extend(
+                    changes
+                        .sources
+                        .removed
+                        .iter()
+                        .map(|path| format!("    removed source: {}", display_cache_text(path))),
+                );
+                lines.extend(
+                    changes
+                        .outputs
+                        .missing
+                        .iter()
+                        .map(|path| format!("    missing output: {}", display_cache_text(path))),
+                );
+                lines.extend(
+                    changes
+                        .environment
+                        .iter()
+                        .map(|name| format!("    changed environment: {name}")),
+                );
+            }
+        }
         lines
     }
 }
@@ -2481,6 +2530,7 @@ mod tests {
             tool_count: 4,
             os: "linux",
             arch: "x86_64",
+            changes: None,
         };
 
         let output = explanation.lines().join("\n");
@@ -2518,8 +2568,50 @@ mod tests {
         assert_eq!(value["environment"]["TOKEN"], true);
         assert_eq!(value["environment"]["MISSING"], false);
         assert_eq!(value["command_input_count"], 2);
+        assert!(value.get("changes").is_some_and(|v| v.is_null()));
         assert!(!json.contains("secret"));
         assert!(!json.contains("hunter2"));
+
+        let mut with_changes = explanation;
+        with_changes.changes = Some(TaskChanges {
+            sources: crate::task::TaskSourceChanges {
+                added: vec!["src/new".into()],
+                modified: vec!["src/a".into()],
+                removed: vec!["src/old".into()],
+            },
+            outputs: crate::task::TaskOutputChanges {
+                missing: vec!["dist".into()],
+            },
+            environment: vec!["TOKEN".into()],
+        });
+        let changed_lines = with_changes.lines().join("\n");
+        assert!(changed_lines.contains("added source: src/new"));
+        assert!(changed_lines.contains("modified source: src/a"));
+        assert!(changed_lines.contains("removed source: src/old"));
+        assert!(changed_lines.contains("missing output: dist"));
+        assert!(changed_lines.contains("changed environment: TOKEN"));
+        let changed_json = with_changes.to_json("build", "cache-key").unwrap();
+        let changed_value: serde_json::Value = serde_json::from_str(&changed_json).unwrap();
+        assert_eq!(
+            changed_value["changes"]["sources"]["added"],
+            serde_json::json!(["src/new"])
+        );
+        assert_eq!(
+            changed_value["changes"]["sources"]["modified"],
+            serde_json::json!(["src/a"])
+        );
+        assert_eq!(
+            changed_value["changes"]["sources"]["removed"],
+            serde_json::json!(["src/old"])
+        );
+        assert_eq!(
+            changed_value["changes"]["outputs"]["missing"],
+            serde_json::json!(["dist"])
+        );
+        assert_eq!(
+            changed_value["changes"]["environment"],
+            serde_json::json!(["TOKEN"])
+        );
     }
 
     #[test]
