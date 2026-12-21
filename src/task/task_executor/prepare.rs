@@ -257,6 +257,14 @@ impl TaskExecutor {
             env.retain(|key, _| !mise_util::env::env_key_eq(key, report_env));
             env_remove.insert(report_env.to_string());
         }
+        // A parent Nusage task's `NUS_MISE.task` (and transient changes) belongs to
+        // that task alone; strip it from an inherited payload so nested `mise run`
+        // tasks never observe stale parent metadata or cache-key noise.
+        super::exec::strip_inherited_nusage_task_metadata(
+            &mut env,
+            &mut env_remove,
+            &env_keys.mise,
+        );
         if Settings::get().env_cache {
             let key = CachedEnv::ensure_encryption_key();
             Self::insert_env_excluded_from_nested_mise_diff(

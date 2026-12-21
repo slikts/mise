@@ -1,21 +1,24 @@
 use crate::cmd::CmdLineRunner;
-use crate::config::{Config, Settings};
+use crate::config::{Config, Settings, SettingsExt};
 use crate::duration;
 use crate::file::display_path;
 use crate::sandbox::SandboxConfig;
 use crate::task::TaskArtifactCache;
 use crate::task::task_cache::CommandInput;
 use crate::task::task_cache_sandbox::{self, SandboxUse};
+use crate::task::task_changes::TaskChanges;
 use crate::task::task_lock;
 use crate::task::task_output::{TaskOutput, trunc};
+use crate::task::task_script_parser::{EnvWords, resolve_env};
 use crate::task::task_source_checker::{remove_auto_output, task_cwd};
-use crate::task::{Task, TaskCacheAudit, TaskCacheOutput};
+use crate::task::{Task, TaskCacheAudit, TaskCacheOutput, TaskContext};
 use crate::ui::style;
 use duct::IntoExecutablePath;
 use eyre::{Context, Report, Result, bail};
 use itertools::Itertools;
 #[cfg(unix)]
 use nix::errno::Errno;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::ops::Deref;
@@ -34,6 +37,334 @@ use crate::secrets::SpawnSecrets;
 
 const COMMAND_INPUT_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_INPUT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const NUS_MISE_ENV: &str = "NUS_MISE";
+const NUS_MISE_VARS_ENV: &str = "NUS_MISE_VARS";
+
+/// Native `MISE_TASK_*` variables that Nusage's `mise_host::project` maps onto
+/// `$mise.task.<field>` and rejects as duplicates if also present in `NUS_MISE.task`.
+const NUSAGE_NATIVE_TASK_ENV_FIELDS: &[(&str, &str)] = &[
+    ("MISE_TASK_NAME", "name"),
+    ("MISE_TASK_FILE", "file"),
+    ("MISE_TASK_DIR", "dir"),
+    ("MISE_TASK_COLOR", "color"),
+    ("MISE_TASK_TIMINGS", "timings"),
+    ("MISE_TASK_MATRIX", "matrix"),
+    ("MISE_TASK_LOCKS", "locks"),
+];
+
+struct ExecProgram<'a> {
+    program: &'a str,
+    args: &'a [String],
+    cmd_verbatim: bool,
+    inline: Option<(&'a str, &'a [String])>,
+    /// The file mise runs, when the task is one: a task file, or the copy
+    /// of a `#!` run script. `program` is its interpreter when a shell runs it.
+    script_file: Option<&'a Path>,
+    /// Whether the spawned process is an actual Nusage (`nus`) handler.
+    is_nusage: bool,
+}
+
+fn is_nusage_program(program: &str) -> bool {
+    crate::path::program_stem(Path::new(program)).as_deref() == Some("nus")
+}
+
+fn shell_runs_nusage(shell: &[String], words: EnvWords) -> bool {
+    let Some(resolved) = resolve_env(shell, words) else {
+        return false;
+    };
+    resolved
+        .first()
+        .is_some_and(|program| is_nusage_program(program))
+}
+
+fn shebang_line_runs_nusage(first_line: &str) -> bool {
+    let Some(shebang) = crate::file::strip_utf8_bom(first_line).strip_prefix("#!") else {
+        return false;
+    };
+    let words: Vec<String> = shebang.split_whitespace().map(str::to_string).collect();
+    shell_runs_nusage(&words, EnvWords::Shebang)
+}
+
+fn file_shebang_runs_nusage(file: &Path) -> bool {
+    use std::io::{BufRead, BufReader};
+    let Ok(f) = std::fs::File::open(file) else {
+        return false;
+    };
+    let mut reader = BufReader::new(f);
+    let mut first_line = String::new();
+    if reader.read_line(&mut first_line).is_err() {
+        return false;
+    }
+    shebang_line_runs_nusage(&first_line)
+}
+
+fn inline_shell_runs_nusage(task: &Task, run_shell: Option<&str>) -> Result<bool> {
+    let shell = match task.shell()? {
+        Some(shell) => shell,
+        None => super::shell::inline_shell(run_shell)?,
+    };
+    Ok(shell_runs_nusage(&shell, EnvWords::Separate))
+}
+
+fn file_runs_nusage(file: &Path, task: &Task) -> Result<bool> {
+    if runs_without_a_shell(file) {
+        Ok(file_shebang_runs_nusage(file))
+    } else {
+        let shell = file_task_shell(file, task)?;
+        Ok(shell_runs_nusage(&shell, EnvWords::Separate))
+    }
+}
+
+fn shebang_script_runs_nusage(script: &str, task: &Task) -> Result<bool> {
+    let first_line = script.lines().next().unwrap_or_default();
+    if cfg!(unix) && !Settings::get().use_file_shell_for_executable_tasks {
+        return Ok(shebang_line_runs_nusage(first_line));
+    }
+    if let Some(shell) = task.shell()? {
+        return Ok(shell_runs_nusage(&shell, EnvWords::Separate));
+    }
+    if let Some(shell) = super::shell::shebang_line_shell(first_line) {
+        return Ok(shell_runs_nusage(&shell, EnvWords::Separate));
+    }
+    Ok(shell_runs_nusage(
+        &Settings::get().default_file_shell()?,
+        EnvWords::Separate,
+    ))
+}
+
+/// Whether `task` executes an actual Nusage (`nus`) handler that receives
+/// resolved [`TaskContext`] metadata directly.
+pub(in crate::task) async fn task_runs_nusage(
+    task: &Task,
+    config: &Arc<Config>,
+    task_file: Option<&Path>,
+    run_shell: Option<&str>,
+) -> Result<bool> {
+    if let Some(file) = task_file {
+        return file_runs_nusage(file, task);
+    }
+    if task.file.is_some() {
+        return match task.file_path(config).await? {
+            Some(file) => file_runs_nusage(&file, task),
+            None => Ok(false),
+        };
+    }
+    let mut inline_is_nusage = None;
+    for entry in task.run() {
+        let scripts: &[String] = match entry {
+            crate::task::RunEntry::Script(script) => std::slice::from_ref(script),
+            crate::task::RunEntry::Parallel { parallel } => parallel.as_slice(),
+            crate::task::RunEntry::SingleTask { .. } | crate::task::RunEntry::TaskGroup { .. } => {
+                continue;
+            }
+        };
+        for script in scripts {
+            let trimmed = script.trim_start();
+            if trimmed.starts_with("#!") {
+                if shebang_script_runs_nusage(trimmed, task)? {
+                    return Ok(true);
+                }
+            } else {
+                let is_nusage = match inline_is_nusage {
+                    Some(v) => v,
+                    None => {
+                        let v = inline_shell_runs_nusage(task, run_shell)?;
+                        inline_is_nusage = Some(v);
+                        v
+                    }
+                };
+                if is_nusage {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Strip stale `"task"` metadata from an inherited `NUS_MISE` payload that was
+/// not configured by this task's own environment.
+///
+/// When `"task"` was the only field (i.e. Mise synthesized `NUS_MISE` for a
+/// parent Nusage task), remove `NUS_MISE` (and a default empty `NUS_MISE_VARS`)
+/// altogether so non-Nusage children, `skip_if`, `command_inputs`, and cache
+/// keys never observe a parent task's identity or transient changes.
+/// User-configured or caller-supplied payloads without `"task"` (such as the
+/// stock control `NUS_MISE='{}' NUS_MISE_VARS='[]'` or legacy `[env] NUS_MISE`)
+/// are left intact.
+pub(super) fn strip_inherited_nusage_task_metadata(
+    env: &mut BTreeMap<String, String>,
+    env_remove: &mut BTreeSet<String>,
+    mise_env_keys: &BTreeSet<String>,
+) {
+    let declared = |target: &str| {
+        mise_env_keys
+            .iter()
+            .any(|key| mise_util::env::env_key_eq(key, target))
+    };
+    if declared(NUS_MISE_ENV) {
+        return;
+    }
+    let Some(existing_key) = env
+        .keys()
+        .find(|key| mise_util::env::env_key_eq(key, NUS_MISE_ENV))
+        .cloned()
+    else {
+        return;
+    };
+    let Some(raw) = env.get(&existing_key) else {
+        return;
+    };
+    let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str::<serde_json::Value>(raw)
+    else {
+        return;
+    };
+    if obj.remove("task").is_none() {
+        return;
+    }
+    if obj.is_empty() {
+        env.retain(|key, _| !mise_util::env::env_key_eq(key, NUS_MISE_ENV));
+        env_remove.insert(NUS_MISE_ENV.to_string());
+        if !declared(NUS_MISE_VARS_ENV) {
+            let is_empty_vars = env
+                .iter()
+                .find(|(key, _)| mise_util::env::env_key_eq(key, NUS_MISE_VARS_ENV))
+                .is_some_and(|(_, value)| value.trim() == "[]");
+            if is_empty_vars {
+                env.retain(|key, _| !mise_util::env::env_key_eq(key, NUS_MISE_VARS_ENV));
+                env_remove.insert(NUS_MISE_VARS_ENV.to_string());
+            }
+        }
+    } else if let Ok(serialized) = serde_json::to_string(&serde_json::Value::Object(obj)) {
+        env.insert(existing_key, serialized);
+    }
+}
+
+fn strip_inherited_nusage_env(
+    env: &BTreeMap<String, String>,
+    filtered: &mut BTreeMap<String, String>,
+) {
+    for key in [NUS_MISE_ENV, NUS_MISE_VARS_ENV] {
+        if !env.keys().any(|k| mise_util::env::env_key_eq(k, key)) {
+            filtered.retain(|k, _| !mise_util::env::env_key_eq(k, key));
+        }
+    }
+}
+
+fn child_env_value_with<'a>(
+    env: &'a BTreeMap<String, String>,
+    env_remove: &BTreeSet<String>,
+    deny_env: bool,
+    target: &str,
+    host_env: &impl Fn(&str) -> Option<String>,
+) -> Option<Cow<'a, str>> {
+    if let Some((_, value)) = env
+        .iter()
+        .find(|(key, _)| mise_util::env::env_key_eq(key, target))
+    {
+        return Some(Cow::Borrowed(value.as_str()));
+    }
+    if !deny_env
+        && !env_remove
+            .iter()
+            .any(|key| mise_util::env::env_key_eq(key, target))
+    {
+        return host_env(target).map(Cow::Owned);
+    }
+    None
+}
+
+fn child_env_value<'a>(
+    env: &'a BTreeMap<String, String>,
+    env_remove: &BTreeSet<String>,
+    deny_env: bool,
+    target: &str,
+) -> Option<Cow<'a, str>> {
+    child_env_value_with(env, env_remove, deny_env, target, &|key| {
+        std::env::var(key).ok()
+    })
+}
+
+/// Build the safe, resolved `$mise.task` JSON object for a Nusage handler from
+/// [`TaskContext`], omitting any keys that Nusage's `mise_host::project` will
+/// already populate from native `MISE_TASK_*` variables present in the child's
+/// environment so Nusage never errors on duplicate keys.
+fn nusage_task_context_object(
+    task_ctx: &TaskContext,
+    has_child_env: impl Fn(&str) -> bool,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let serde_json::Value::Object(mut task_obj) = serde_json::to_value(task_ctx)? else {
+        unreachable!("TaskContext always serializes to a JSON object");
+    };
+    for &(env_key, task_field) in NUSAGE_NATIVE_TASK_ENV_FIELDS {
+        if has_child_env(env_key) {
+            task_obj.remove(task_field);
+        }
+    }
+    Ok(task_obj)
+}
+
+/// Attach transient invocation change evidence onto a Nusage `$mise.task`
+/// object, writing an explicit JSON `null` when no comparison is available.
+fn attach_nusage_task_changes(
+    task_obj: &mut serde_json::Map<String, serde_json::Value>,
+    changes: Option<&TaskChanges>,
+) -> Result<()> {
+    let value = match changes {
+        Some(changes) => serde_json::to_value(changes)?,
+        None => serde_json::Value::Null,
+    };
+    task_obj.insert("changes".to_string(), value);
+    Ok(())
+}
+
+/// Deliver resolved task metadata (and transient change evidence) to an actual
+/// Nusage handler through the existing `NUS_MISE` / `NUS_MISE_VARS` protocol.
+///
+/// Preserves non-task fields from an existing valid JSON `NUS_MISE` object and
+/// any existing `NUS_MISE_VARS` binding for legacy compatibility, while always
+/// replacing `NUS_MISE.task` with the current task's fresh context. Malformed
+/// user-supplied `NUS_MISE` values are left untouched for Nusage to reject.
+fn apply_nusage_task_env_with(
+    env: &mut BTreeMap<String, String>,
+    env_remove: &mut BTreeSet<String>,
+    deny_env: bool,
+    task_obj: serde_json::Map<String, serde_json::Value>,
+    host_env: &impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    let existing_mise = child_env_value_with(env, env_remove, deny_env, NUS_MISE_ENV, host_env)
+        .map(Cow::into_owned);
+    let mut payload = match existing_mise.as_deref() {
+        None => serde_json::Map::new(),
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => return Ok(()),
+        },
+    };
+    payload.insert("task".to_string(), serde_json::Value::Object(task_obj));
+
+    let serialized = serde_json::to_string(&serde_json::Value::Object(payload))?;
+    env.retain(|key, _| !mise_util::env::env_key_eq(key, NUS_MISE_ENV));
+    env_remove.retain(|key| !mise_util::env::env_key_eq(key, NUS_MISE_ENV));
+    env.insert(NUS_MISE_ENV.to_string(), serialized);
+
+    if child_env_value_with(env, env_remove, deny_env, NUS_MISE_VARS_ENV, host_env).is_none() {
+        env_remove.retain(|key| !mise_util::env::env_key_eq(key, NUS_MISE_VARS_ENV));
+        env.insert(NUS_MISE_VARS_ENV.to_string(), "[]".to_string());
+    }
+    Ok(())
+}
+
+fn apply_nusage_task_env(
+    env: &mut BTreeMap<String, String>,
+    env_remove: &mut BTreeSet<String>,
+    deny_env: bool,
+    task_obj: serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    apply_nusage_task_env_with(env, env_remove, deny_env, task_obj, &|key| {
+        std::env::var(key).ok()
+    })
+}
 
 /// Whether output must go through the redactor: a configured `redact` entry, or a value this
 /// task was granted. A task without a grant holds no inherited secret (M2 strips them), so a
@@ -121,12 +452,16 @@ impl TaskExecutor {
         } else {
             let (program, shell_args, cmd_verbatim) =
                 self.get_cmd_program_and_args(script, ctx.task, args)?;
+            let is_nusage = inline_shell_runs_nusage(ctx.task, self.shell.as_deref())?;
             self.exec_program(
-                &program,
-                &shell_args,
-                cmd_verbatim,
-                Some((script, args)),
-                None,
+                ExecProgram {
+                    program: &program,
+                    args: &shell_args,
+                    cmd_verbatim,
+                    inline: Some((script, args)),
+                    script_file: None,
+                    is_nusage,
+                },
                 ctx,
             )
             .await
@@ -156,6 +491,7 @@ impl TaskExecutor {
             // secrets has no artifact cache, so grants never reach command inputs.
             mise_util::env::strip_inherited_secrets_for_child(&mut filtered, &mut BTreeSet::new());
             strip_inherited_report_file(resolved_env, &mut filtered);
+            strip_inherited_nusage_env(resolved_env, &mut filtered);
             filtered
         } else {
             resolved_env.clone()
@@ -258,7 +594,17 @@ impl TaskExecutor {
             ..ctx
         };
         if let Err(err) = self
-            .exec_program(&job.program, &job.args, false, None, None, on_host)
+            .exec_program(
+                ExecProgram {
+                    program: &job.program,
+                    args: &job.args,
+                    cmd_verbatim: false,
+                    inline: None,
+                    script_file: None,
+                    is_nusage: false,
+                },
+                on_host,
+            )
             .await
         {
             // What ended is the SSH client. A `timeout` ends it alone, so the task may
@@ -316,19 +662,41 @@ impl TaskExecutor {
     async fn exec(&self, file: &Path, args: &[String], ctx: TaskExecContext<'_>) -> Result<()> {
         if runs_without_a_shell(file) {
             let program = file.display().to_string();
+            let is_nusage = file_shebang_runs_nusage(file);
             return self
-                .exec_program(&program, args, false, None, Some(file), ctx)
+                .exec_program(
+                    ExecProgram {
+                        program: &program,
+                        args,
+                        cmd_verbatim: false,
+                        inline: None,
+                        script_file: Some(file),
+                        is_nusage,
+                    },
+                    ctx,
+                )
                 .await;
         }
         // Resolved once, from the file the user wrote, and then used for both decisions below.
         let shell = file_task_shell(file, ctx.task)?;
+        let is_nusage = shell_runs_nusage(&shell, EnvWords::Separate);
         // Held, not dropped: the copy has to outlive the spawn below, and binding it here
         // is what keeps it on disk for exactly that long. See [`ps1_shim`].
         let shim = ps1_shim(file, &shell)?;
         let script = shim.as_deref().unwrap_or(file);
         let (program, args) = self.get_file_program_and_args(script, &shell, args)?;
-        self.exec_program(&program, &args, false, None, Some(script), ctx)
-            .await
+        self.exec_program(
+            ExecProgram {
+                program: &program,
+                args: &args,
+                cmd_verbatim: false,
+                inline: None,
+                script_file: Some(script),
+                is_nusage,
+            },
+            ctx,
+        )
+        .await
     }
 
     async fn exec_with_text_file_busy_retry(
@@ -361,17 +729,15 @@ impl TaskExecutor {
         }
     }
 
-    async fn exec_program(
-        &self,
-        program: &str,
-        args: &[String],
-        cmd_verbatim: bool,
-        inline: Option<(&str, &[String])>,
-        // The file mise runs, when the task is one: a task file, or the copy
-        // of a `#!` run script. `program` is its interpreter when a shell runs it.
-        script_file: Option<&Path>,
-        ctx: TaskExecContext<'_>,
-    ) -> Result<()> {
+    async fn exec_program(&self, target: ExecProgram<'_>, ctx: TaskExecContext<'_>) -> Result<()> {
+        let ExecProgram {
+            program,
+            args,
+            cmd_verbatim,
+            inline,
+            script_file,
+            is_nusage,
+        } = target;
         let TaskExecContext {
             task,
             env,
@@ -388,7 +754,12 @@ impl TaskExecutor {
             on_host,
             on_spawn,
             retry,
+            changes,
         } = ctx;
+
+        if let Some(changes) = changes {
+            trace!("task {} invocation changes: {:?}", task.name, changes);
+        }
 
         let sandbox_tmp = sandbox_tmp.filter(|_| !on_host).map(|dir| dir.path());
         #[cfg(not(windows))]
@@ -475,6 +846,7 @@ impl TaskExecutor {
             // cannot undo this because the runner sets `env` afterwards.
             mise_util::env::strip_inherited_secrets_for_child(&mut filtered, &mut BTreeSet::new());
             strip_inherited_report_file(env, &mut filtered);
+            strip_inherited_nusage_env(env, &mut filtered);
             if let Some(dir) = sandbox_tmp {
                 filtered.insert("TMPDIR".to_string(), dir.to_string_lossy().into_owned());
             }
@@ -482,6 +854,32 @@ impl TaskExecutor {
             &sandbox_env
         } else {
             env
+        };
+        // Deliver resolved task context and transient change evidence only to actual
+        // Nusage handlers, after cache-key computation and sandbox filtering, and
+        // before secret grants are applied.
+        let nusage_env;
+        let nusage_env_remove;
+        let (env, env_remove) = if is_nusage && !on_host && !self.dry_run {
+            let deny_env = sandbox.effective_deny_env();
+            let task_ctx = if child_env_value(env, env_remove, deny_env, "MISE_TASK_DIR").is_some()
+            {
+                task.task_context_with_dir(None)
+            } else {
+                task.task_context(&config).await?
+            };
+            let mut task_obj = nusage_task_context_object(&task_ctx, |key| {
+                child_env_value(env, env_remove, deny_env, key).is_some()
+            })?;
+            attach_nusage_task_changes(&mut task_obj, changes)?;
+            let mut e = env.clone();
+            let mut r = env_remove.clone();
+            apply_nusage_task_env(&mut e, &mut r, deny_env, task_obj)?;
+            nusage_env = e;
+            nusage_env_remove = r;
+            (&nusage_env, &nusage_env_remove)
+        } else {
+            (env, env_remove)
         };
         // Grants go in last, after the sandbox filter and the inherited-secret strip: a
         // granted key that shares a name with an inherited one must survive both. The
@@ -1019,5 +1417,289 @@ mod tests {
             .map(|p| format!("{p:?}"))
             .collect();
         assert!(keys.iter().all(|k| !k.contains("DEPLOY_KEY")), "{keys:?}");
+    }
+
+    #[test]
+    fn nusage_handler_detection_scopes_to_actual_nus_handlers() {
+        for shebang in [
+            "#!/usr/bin/env nus\n",
+            "\u{feff}#!/usr/bin/env nus\r\n",
+            "#! /usr/bin/env nus\n",
+            "#!/usr/bin/env -S nus\n",
+            "#!/usr/bin/env -S FOO=1 nus\n",
+            "#!/usr/local/bin/nus\n",
+            "#!/usr/bin/env nus.exe\n",
+        ] {
+            assert!(
+                shebang_line_runs_nusage(shebang),
+                "expected nusage shebang: {shebang:?}"
+            );
+        }
+        for shebang in [
+            "#!/usr/bin/env nu\n",
+            "#!/usr/bin/env bash\n",
+            "#!/bin/sh\n",
+            "#!/usr/bin/env -S FOO='a b' nus\n",
+            "echo hi\n",
+        ] {
+            assert!(
+                !shebang_line_runs_nusage(shebang),
+                "did not expect nusage shebang: {shebang:?}"
+            );
+        }
+
+        for shell in [
+            vec!["nus".to_string()],
+            vec!["/opt/bin/nus".to_string(), "-c".to_string()],
+            vec!["env".to_string(), "nus".to_string(), "-c".to_string()],
+            vec![r"C:\bin\nus.exe".to_string(), "-c".to_string()],
+        ] {
+            assert!(
+                shell_runs_nusage(&shell, EnvWords::Separate),
+                "expected nusage shell: {shell:?}"
+            );
+        }
+        for shell in [
+            vec!["nu".to_string(), "-c".to_string()],
+            vec!["sh".to_string(), "-c".to_string()],
+            vec!["bash".to_string()],
+            vec!["env".to_string(), "bash".to_string(), "-c".to_string()],
+            vec![],
+        ] {
+            assert!(
+                !shell_runs_nusage(&shell, EnvWords::Separate),
+                "did not expect nusage shell: {shell:?}"
+            );
+        }
+
+        // A file literally named `nus` whose shebang invokes bash is not a Nusage handler.
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_nus = tmp.path().join("nus");
+        std::fs::write(&fake_nus, "#!/usr/bin/env bash\necho hi\n").unwrap();
+        assert!(!file_shebang_runs_nusage(&fake_nus));
+
+        let real_nus = tmp.path().join("inspect.nu");
+        std::fs::write(&real_nus, "#!/usr/bin/env nus\n$mise.task\n").unwrap();
+        assert!(file_shebang_runs_nusage(&real_nus));
+    }
+
+    #[test]
+    fn nusage_task_context_avoids_duplicate_native_keys_and_redacts_secrets() {
+        use crate::config::config_file::mise_toml::EnvList;
+        use crate::config::env_directive::EnvDirective;
+        use crate::task::RunEntry;
+        use indexmap::IndexMap;
+        use mise_config::task::{TaskDep, TaskOutputs, TaskSecrets};
+        use std::path::PathBuf;
+
+        let task = Task {
+            name: "report".into(),
+            display_name: "report".into(),
+            description: "Report on one item".into(),
+            tags: vec!["query".into()],
+            config_source: PathBuf::from("/repo/mise.toml"),
+            depends: vec![TaskDep {
+                task: "lookup".into(),
+                args: vec!["dep-arg-sentinel".into()],
+                env: IndexMap::from([("DEP_PRIVATE".into(), "dep-env-sentinel".into())]),
+                optional: false,
+                tags: vec![],
+            }],
+            sources: vec!["src/*".into()],
+            outputs: TaskOutputs::Files(vec!["result".into()]),
+            file: Some(PathBuf::from("/repo/inspect.nu")),
+            env: EnvList(vec![EnvDirective::Val(
+                "PRIVATE".into(),
+                "private-marker".into(),
+                Default::default(),
+            )]),
+            run: vec![RunEntry::Script("echo secret-command-body".into())],
+            skip_if: Some("test -f skip-body".into()),
+            secrets: Some(serde_json::from_str::<TaskSecrets>(r#"["REPORT_SECRET"]"#).unwrap()),
+            ..Default::default()
+        };
+        let ctx = task.task_context_with_dir(Some(PathBuf::from("/repo")));
+
+        // When native MISE_TASK_* vars are present in child env, omit those keys so Nusage
+        // does not fail with duplicate context fields; unrelated MISE_TASK_* keys do not strip.
+        let present = |key: &str| {
+            matches!(
+                key,
+                "MISE_TASK_NAME" | "MISE_TASK_FILE" | "MISE_TASK_DIR" | "MISE_TASK_DESCRIPTION"
+            )
+        };
+        let obj = nusage_task_context_object(&ctx, present).unwrap();
+        assert!(!obj.contains_key("name"));
+        assert!(!obj.contains_key("file"));
+        assert!(!obj.contains_key("dir"));
+        assert_eq!(obj["description"], "Report on one item");
+        assert_eq!(obj["tags"], serde_json::json!(["query"]));
+        assert_eq!(obj["depends"], serde_json::json!(["lookup"]));
+        assert!(!obj.contains_key("env"));
+        assert!(!obj.contains_key("vars"));
+        assert!(!obj.contains_key("run"));
+        assert!(!obj.contains_key("secrets"));
+        let encoded = serde_json::to_string(&obj).unwrap();
+        for forbidden in [
+            "private-marker",
+            "dep-arg-sentinel",
+            "dep-env-sentinel",
+            "REPORT_SECRET",
+            "secret-command-body",
+            "skip-body",
+        ] {
+            assert!(!encoded.contains(forbidden), "leaked {forbidden}");
+        }
+
+        // Under deny_env where MISE_TASK_* are stripped, retain name/file/dir in NUS_MISE.task.
+        let sandbox_obj = nusage_task_context_object(&ctx, |_| false).unwrap();
+        assert_eq!(sandbox_obj["name"], "report");
+        assert_eq!(sandbox_obj["file"], "/repo/inspect.nu");
+        assert_eq!(sandbox_obj["dir"], "/repo");
+    }
+
+    #[test]
+    fn nusage_task_env_preserves_legacy_replaces_stale_task_and_attaches_changes() {
+        use crate::task::task_changes::{TaskOutputChanges, TaskSourceChanges};
+
+        let task = Task {
+            name: "record".into(),
+            display_name: "record".into(),
+            description: "Fresh child".into(),
+            tags: vec!["child".into()],
+            ..Default::default()
+        };
+        let ctx = task.task_context_with_dir(None);
+        let no_host = |_: &str| None;
+
+        // Cold native run without legacy exports gets NUS_MISE with explicit null changes
+        // and default empty NUS_MISE_VARS.
+        let mut obj = nusage_task_context_object(&ctx, |k| k == "MISE_TASK_NAME").unwrap();
+        attach_nusage_task_changes(&mut obj, None).unwrap();
+        let mut env = BTreeMap::new();
+        let mut env_remove =
+            BTreeSet::from([NUS_MISE_ENV.to_string(), NUS_MISE_VARS_ENV.to_string()]);
+        apply_nusage_task_env_with(&mut env, &mut env_remove, false, obj, &no_host).unwrap();
+        assert!(!env_remove.contains(NUS_MISE_ENV));
+        assert!(!env_remove.contains(NUS_MISE_VARS_ENV));
+        assert_eq!(env[NUS_MISE_VARS_ENV], "[]");
+        let parsed: serde_json::Value = serde_json::from_str(&env[NUS_MISE_ENV]).unwrap();
+        assert_eq!(parsed["task"]["description"], "Fresh child");
+        assert_eq!(parsed["task"]["tags"], serde_json::json!(["child"]));
+        assert!(parsed["task"].as_object().unwrap().contains_key("changes"));
+        assert!(parsed["task"]["changes"].is_null());
+
+        // Legacy NUS_MISE + NUS_MISE_VARS keep non-task fields and vars while replacing stale
+        // task metadata and attaching exact transient changes.
+        let changes = TaskChanges {
+            sources: TaskSourceChanges {
+                added: vec![],
+                modified: vec!["src/value".into()],
+                removed: vec!["src/spare".into()],
+            },
+            outputs: TaskOutputChanges { missing: vec![] },
+            environment: vec!["MODE".into()],
+        };
+        let mut obj = nusage_task_context_object(&ctx, |k| k == "MISE_TASK_NAME").unwrap();
+        attach_nusage_task_changes(&mut obj, Some(&changes)).unwrap();
+        let mut legacy_env = BTreeMap::from([
+            (
+                NUS_MISE_ENV.to_string(),
+                r#"{"config_root":"/repo","env":{},"mise_env":["dev"],"task":{"tags":["stale"],"description":"Old"}}"#
+                    .to_string(),
+            ),
+            (
+                NUS_MISE_VARS_ENV.to_string(),
+                r#"[["channel","stable"]]"#.to_string(),
+            ),
+        ]);
+        let mut legacy_remove = BTreeSet::new();
+        apply_nusage_task_env_with(&mut legacy_env, &mut legacy_remove, false, obj, &no_host)
+            .unwrap();
+        assert_eq!(legacy_env[NUS_MISE_VARS_ENV], r#"[["channel","stable"]]"#);
+        let parsed: serde_json::Value = serde_json::from_str(&legacy_env[NUS_MISE_ENV]).unwrap();
+        assert_eq!(parsed["config_root"], "/repo");
+        assert_eq!(parsed["mise_env"], serde_json::json!(["dev"]));
+        assert_eq!(parsed["task"]["description"], "Fresh child");
+        assert_eq!(parsed["task"]["tags"], serde_json::json!(["child"]));
+        assert_eq!(
+            parsed["task"]["changes"],
+            serde_json::to_value(&changes).unwrap()
+        );
+
+        // Malformed user-supplied NUS_MISE is left untouched for Nusage to reject.
+        let mut malformed_env = BTreeMap::from([(NUS_MISE_ENV.to_string(), "not-json".into())]);
+        let obj = nusage_task_context_object(&ctx, |_| false).unwrap();
+        apply_nusage_task_env_with(
+            &mut malformed_env,
+            &mut BTreeSet::new(),
+            false,
+            obj,
+            &no_host,
+        )
+        .unwrap();
+        assert_eq!(malformed_env[NUS_MISE_ENV], "not-json");
+    }
+
+    #[test]
+    fn strip_inherited_nusage_task_metadata_clears_stale_parent_only() {
+        let none_declared = BTreeSet::new();
+
+        // Mise-synthesized parent payload is removed completely along with default empty vars.
+        let mut env = BTreeMap::from([
+            (
+                NUS_MISE_ENV.to_string(),
+                r#"{"task":{"tags":["parent"],"changes":null}}"#.to_string(),
+            ),
+            (NUS_MISE_VARS_ENV.to_string(), "[]".to_string()),
+        ]);
+        let mut env_remove = BTreeSet::new();
+        strip_inherited_nusage_task_metadata(&mut env, &mut env_remove, &none_declared);
+        assert!(!env.contains_key(NUS_MISE_ENV));
+        assert!(!env.contains_key(NUS_MISE_VARS_ENV));
+        assert!(env_remove.contains(NUS_MISE_ENV));
+        assert!(env_remove.contains(NUS_MISE_VARS_ENV));
+
+        // Legacy payload plus parent task strips only the stale task entry.
+        let mut mixed = BTreeMap::from([
+            (
+                NUS_MISE_ENV.to_string(),
+                r#"{"mise_env":["dev"],"task":{"tags":["parent"]}}"#.to_string(),
+            ),
+            (
+                NUS_MISE_VARS_ENV.to_string(),
+                r#"[["channel","stable"]]"#.to_string(),
+            ),
+        ]);
+        let mut mixed_remove = BTreeSet::new();
+        strip_inherited_nusage_task_metadata(&mut mixed, &mut mixed_remove, &none_declared);
+        let parsed: serde_json::Value = serde_json::from_str(&mixed[NUS_MISE_ENV]).unwrap();
+        assert_eq!(parsed, serde_json::json!({"mise_env": ["dev"]}));
+        assert_eq!(mixed[NUS_MISE_VARS_ENV], r#"[["channel","stable"]]"#);
+        assert!(mixed_remove.is_empty());
+
+        // Stock control (`NUS_MISE='{}' NUS_MISE_VARS='[]'`) has no `task` key and stays intact.
+        let mut stock = BTreeMap::from([
+            (NUS_MISE_ENV.to_string(), "{}".to_string()),
+            (NUS_MISE_VARS_ENV.to_string(), "[]".to_string()),
+        ]);
+        let mut stock_remove = BTreeSet::new();
+        strip_inherited_nusage_task_metadata(&mut stock, &mut stock_remove, &none_declared);
+        assert_eq!(stock[NUS_MISE_ENV], "{}");
+        assert_eq!(stock[NUS_MISE_VARS_ENV], "[]");
+        assert!(stock_remove.is_empty());
+
+        // Task-declared NUS_MISE is left untouched even if it contains `task`.
+        let mut declared_env = BTreeMap::from([(
+            NUS_MISE_ENV.to_string(),
+            r#"{"task":{"custom":true}}"#.to_string(),
+        )]);
+        let declared_keys = BTreeSet::from([NUS_MISE_ENV.to_string()]);
+        strip_inherited_nusage_task_metadata(
+            &mut declared_env,
+            &mut BTreeSet::new(),
+            &declared_keys,
+        );
+        assert_eq!(declared_env[NUS_MISE_ENV], r#"{"task":{"custom":true}}"#);
     }
 }

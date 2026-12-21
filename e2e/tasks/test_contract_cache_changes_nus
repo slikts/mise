@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# A running task needs the same evidence even with artifact caching turned off.
+# The two inline exports on the stock control belong to older nus versions.
+require_cmd jq
+require_cmd nu
+require_cmd nus
+
+cat >record.nu <<'NU'
+#!/usr/bin/env nus
+#USAGE about "Record the inputs responsible for this run"
+$mise.task | to json -r | save -f task.json
+open --raw src/value | save -f result
+NU
+chmod +x record.nu
+
+for dir in stock native; do
+  mkdir -p "$dir/src"
+  echo old >"$dir/src/value"
+  echo spare >"$dir/src/spare"
+  cat >"$dir/mise.toml" <<'TOML'
+[settings]
+task.source_freshness_hash_contents = true
+
+[tasks.record]
+file = "../record.nu"
+sources = ["src/*"]
+outputs = ["result"]
+cache = { enabled = true }
+TOML
+done
+
+# With artifact caching off, an unchanged run skips and a backdated edit rebuilds.
+assert_succeed "NUS_MISE='{}' NUS_MISE_VARS='[]' mise -C stock run --task-cache off record"
+assert "cat stock/result" old
+rm stock/task.json
+assert_succeed "NUS_MISE='{}' NUS_MISE_VARS='[]' mise -C stock run --task-cache off record"
+assert "test ! -e stock/task.json"
+echo new >stock/src/value
+touch -t 200101010000 stock/src/value
+rm stock/src/spare
+assert_succeed "NUS_MISE='{}' NUS_MISE_VARS='[]' mise -C stock run --task-cache off record"
+assert "cat stock/result" new
+assert "jq -r .name stock/task.json" record
+
+# The same task starts cold in another project without the legacy exports.
+# The first run must explicitly report that no comparison is available.
+assert_succeed "mise -C native run --task-cache off record"
+assert "cat native/result" old
+assert_succeed "jq -e 'has(\"changes\") and .changes == null' native/task.json"
+
+echo new >native/src/value
+touch -t 200101010000 native/src/value
+rm native/src/spare
+assert_succeed "mise -C native run --task-cache off record"
+assert "cat native/result" new
+assert_json "jq '.changes.sources | {added,modified,removed}' native/task.json" \
+  '{"added":[],"modified":["src/value"],"removed":["src/spare"]}'
+
+# Compare the CLI explanation and the running task body for one further edit.
+assert_succeed "mise -C native run --force --task-cache local-only record"
+echo final >native/src/value
+mise -C native run --dry-run --task-cache local-only --task-cache-explain-json record >native/explain.json
+assert_succeed "mise -C native run --task-cache local-only record"
+assert "cat native/result" final
+assert_succeed "jq -e --slurpfile e native/explain.json '.changes.sources.modified == [\"src/value\"] and .changes == \$e[0].changes' native/task.json"

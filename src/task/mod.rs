@@ -37,7 +37,9 @@ pub mod task_cache;
 mod task_cache_audit;
 pub(crate) mod task_cache_sandbox;
 mod task_cache_store;
+pub mod task_changes;
 pub(crate) mod task_confirm;
+pub mod task_context;
 pub mod task_context_builder;
 mod task_dep;
 mod task_env;
@@ -92,7 +94,9 @@ pub(crate) use render::{
 pub(crate) use task_cache::TaskCacheOutput;
 pub use task_cache::{TaskArtifactCache, TaskCacheConfig, TaskCacheMode};
 pub(crate) use task_cache_audit::TaskCacheAudit;
+pub use task_changes::{TaskChanges, TaskInvocationChanges, TaskOutputChanges, TaskSourceChanges};
 pub(crate) use task_confirm::TaskConfirm;
+pub use task_context::{TaskContext, TaskContextUsage, TaskDepSelector};
 pub(crate) use task_env::{
     clear_usage_env, env_contains_key, is_usage_env_key, literal_directive_values, reset,
 };
