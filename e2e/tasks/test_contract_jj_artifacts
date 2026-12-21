@@ -29,14 +29,16 @@ explain() {
   mise run --task-cache local-only --dry-run --task-cache-explain-json build
 }
 
-# Stock control. Restoring a deleted directory really avoids a second execution.
+# Stock control. Keep just the local artifact and discard freshness state.
 export MISE_TASK_CACHE_DIR="$TMPDIR/stock"
 build
-rm -r dist
+export MISE_CACHE_DIR="$TMPDIR/stock-cache" MISE_STATE_DIR="$TMPDIR/stock-state"
+rm dist/tool dist/current
+echo stale >dist/extra
 build
 assert "wc -l <runs | tr -d ' '" 1
 assert "cat dist/current" control
-assert "test -x dist/tool && test -L dist/current"
+assert "test -x dist/tool && test -L dist/current && test ! -e dist/extra"
 explain >"$TMPDIR/stock.json"
 assert_succeed "jq -e '.cache_key | type == \"string\" and length > 0' '$TMPDIR/stock.json'"
 
@@ -61,7 +63,7 @@ assert_not_contains "jj file list -r @" dist/tool
 assert_empty "jj log -r 'ancestors(@) & $revision' --no-graph -T commit_id"
 
 # Start cold, including the filesystem cache. Restore exactly the declared directory.
-export MISE_TASK_CACHE_DIR="$TMPDIR/cold" MISE_CACHE_DIR="$TMPDIR/cold-state"
+export MISE_TASK_CACHE_DIR="$TMPDIR/cold" MISE_CACHE_DIR="$TMPDIR/cold-cache" MISE_STATE_DIR="$TMPDIR/cold-state"
 rm dist/tool dist/current
 echo stale >dist/extra
 build
@@ -97,7 +99,7 @@ echo note >unrelated
 third_commit=$(jj log -r @ --no-graph -T commit_id)
 assert "test '$third_commit' != '$source_commit' && test '$third_commit' != '$second_commit'"
 assert "jj file show -r '$third_commit' unrelated" note
-export MISE_TASK_CACHE_DIR="$TMPDIR/reuse" MISE_CACHE_DIR="$TMPDIR/reuse-state"
+export MISE_TASK_CACHE_DIR="$TMPDIR/reuse" MISE_CACHE_DIR="$TMPDIR/reuse-cache" MISE_STATE_DIR="$TMPDIR/reuse-state"
 rm -r dist
 build
 assert "wc -l <runs | tr -d ' '" 3
