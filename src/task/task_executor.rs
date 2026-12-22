@@ -1268,25 +1268,31 @@ impl TaskExecutor {
                     if !parallel_script {
                         remove_auto_output(task, config).await?;
                     }
-                    self.exec_task_run_entries(
-                        rendered_run_scripts,
-                        TaskRunEntriesContext {
-                            config,
-                            exec: exec_ctx,
-                            task_env: &task_env,
-                            sched_tx: sched_tx.clone(),
-                            guard: &mut confirm_guard,
-                            completion_state: &completion_state,
-                            semaphore: semaphore.clone(),
-                            permit: &mut *permit,
-                            holds_locks: task_locks.as_ref().is_some_and(|held| !held.is_empty()),
-                            template_extras: &template_extras,
-                            cli_grant: self
-                                .cli_secrets
-                                .as_ref()
-                                .and_then(|cli| cli.for_task(task, injected)),
-                            report_id,
-                        },
+                    // Boxed, like `exec_on_host` above: inline it overflows a worker's stack in a
+                    // debug build once the task has also installed tools.
+                    Box::pin(
+                        self.exec_task_run_entries(
+                            rendered_run_scripts,
+                            TaskRunEntriesContext {
+                                config,
+                                exec: exec_ctx,
+                                task_env: &task_env,
+                                sched_tx: sched_tx.clone(),
+                                guard: &mut confirm_guard,
+                                completion_state: &completion_state,
+                                semaphore: semaphore.clone(),
+                                permit: &mut *permit,
+                                holds_locks: task_locks
+                                    .as_ref()
+                                    .is_some_and(|held| !held.is_empty()),
+                                template_extras: &template_extras,
+                                cli_grant: self
+                                    .cli_secrets
+                                    .as_ref()
+                                    .and_then(|cli| cli.for_task(task, injected)),
+                                report_id,
+                            },
+                        ),
                     )
                     .await?;
                     trace!(
