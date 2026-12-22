@@ -334,6 +334,20 @@ pub(crate) struct Run {
     )]
     pub report_file: Option<PathBuf>,
 
+    /// Write the JSON report of `--report-file` as a new file in this directory
+    ///
+    /// Each run publishes one `.json` file under a name of its own, so runs that end at the same
+    /// time do not overwrite each other, and a reader never sees an unfinished one. Every
+    /// `mise run` that the tasks start does the same. Can be combined with `--report-file`. A
+    /// dry run writes nothing.
+    #[usage(
+        long,
+        value_name = "DIR",
+        env = "MISE_TASK_REPORT_DIR",
+        value_hint = ValueHint::DirPath
+    )]
+    pub report_dir: Option<PathBuf>,
+
     /// [experimental] Give the named tasks these secrets (comma-separated); their
     /// dependencies and subtasks do not get them
     ///
@@ -562,7 +576,7 @@ pub(crate) struct Run {
     #[usage(skip)]
     pub telemetry: Option<otel::TaskRunTelemetry>,
 
-    /// What `--report-file` writes, shared with the task jobs.
+    /// What `--report-file` and `--report-dir` write, shared with the task jobs.
     #[usage(skip)]
     pub run_report: Option<Arc<RunReport>>,
 
@@ -1493,37 +1507,41 @@ impl Run {
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
-        let report_path = self
-            .report_file
-            .clone()
-            .filter(|path| !path.as_os_str().is_empty() && !self.only_prints_help());
-        let Some(report_path) = report_path else {
-            return self.run_tasks(None).await;
+        let given = |path: &Option<PathBuf>| {
+            path.clone()
+                .filter(|path| !path.as_os_str().is_empty() && !self.only_prints_help())
         };
+        let report_path = given(&self.report_file);
         // `mise run` rejects the flag or its env var with `--dry-run`, but a bare
         // `mise --dry-run <task>` builds this command without that check, so it is
         // repeated here: a dry run runs nothing to report.
-        if self.dry_run {
+        if self.dry_run && report_path.is_some() {
             bail!(
                 "--report-file ({}) cannot be used with --dry-run",
                 crate::task::run_report::REPORT_FILE_ENV
             );
         }
+        // Not an error: a task gets the directory from the run that started it, and may do a
+        // dry run.
+        let report_dir = given(&self.report_dir).filter(|_| !self.dry_run);
+        if report_path.is_none() && report_dir.is_none() {
+            return self.run_tasks(None).await;
+        }
         // Resolved now, against the directory the run was started from.
-        let report_path = std::env::current_dir()?.join(report_path);
-        let report = Arc::new(RunReport::new());
+        let cwd = std::env::current_dir()?;
+        let report = RunReport::new()
+            .with_graph(Settings::get().task.report_detail == "graph")
+            .with_dir(report_dir.map(|dir| cwd.join(dir)));
+        let report = Arc::new(report);
         self.run_report = Some(report.clone());
         // Writes on drop too, for a Ctrl-C that drops this future before it returns.
-        let mut writer = RunReportWriter::new(report_path, report);
+        let mut writer = RunReportWriter::new(report_path.map(|path| cwd.join(path)), report);
         let result = self.run_tasks(Some(&mut writer)).await;
-        let path = writer.path().to_path_buf();
         let written = writer.finish(result.is_err(), ctrlc::is_cancelled());
         match (result, written) {
-            (Ok(()), Err(err)) => {
-                Err(err.wrap_err(format!("failed to write {}", display_path(&path))))
-            }
+            (Ok(()), Err(err)) => Err(err),
             (result, Err(err)) => {
-                warn!("failed to write {}: {err:#}", display_path(&path));
+                warn!("{err:#}");
                 result
             }
             (result, Ok(())) => result,
@@ -2039,7 +2057,7 @@ impl Run {
         time!("parallelize_tasks start");
 
         // Step 1: Prepare tasks (resolve dependencies, fetch, validate)
-        let tasks = self.prepare_tasks(&config, tasks).await?;
+        let mut tasks = self.prepare_tasks(&config, tasks).await?;
         // Every task of the graph has to be one mise can send, before a daemon starts or
         // a tool is installed for any of them. Nothing connects yet.
         let remote_exec = match on_host {
@@ -2088,9 +2106,7 @@ impl Run {
             .await?;
         }
         if let Some(report) = &self.run_report {
-            for task in tasks.all_in_creation_order() {
-                report.schedule(task);
-            }
+            report.schedule_graph(&mut tasks, None);
         }
         let num_tasks = tasks.all().count();
 
@@ -2326,9 +2342,14 @@ impl Run {
         let semaphore = ctx.semaphore.clone();
         ctx.jset.lock().await.spawn(async move {
             let mut permit = permit_opt;
-            let (completion_state, dependency_state) = {
+            let (completion_state, dependency_state, report_id) = {
                 let deps = deps_for_remove.lock().await;
-                (deps.completion_state(), deps.dependency_state(&task))
+                let report = this.run_report.as_ref();
+                (
+                    deps.completion_state(),
+                    deps.dependency_state(&task),
+                    report.map(|report| report.start_task(&deps, &task)),
+                )
             };
             // The task's span stays live for as long as the task runs, so its
             // context is available for W3C propagation. Ended below.
@@ -2343,7 +2364,6 @@ impl Run {
                 .map(|t| t.start_task(&task, &otel_args, ctx.config.project_root.as_ref()));
             let otel_span_cx = otel_span.as_ref().map(|span| span.span_context().clone());
             let usage = otel_span.as_ref().map(|span| span.usage_recorder());
-            let report_id = this.run_report.as_ref().map(|report| report.start(&task));
             let env_resolved = this
                 .task_history
                 .as_ref()
@@ -2568,7 +2588,9 @@ impl Run {
         }
         self.add_failed_task(task.clone(), Error::get_exit_status(&err));
         if let Some(report) = &self.run_report {
-            let id = report.start(&task);
+            let deps = deps_for_remove.lock().await;
+            let id = report.start_task(&deps, &task);
+            drop(deps);
             report.finish(id, TaskReportStatus::Failed, Error::get_exit_status(&err));
         }
         if !self.continue_on_error {

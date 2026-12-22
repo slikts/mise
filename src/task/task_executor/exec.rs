@@ -4,6 +4,7 @@ use crate::duration;
 use crate::file::display_path;
 use crate::sandbox::SandboxConfig;
 use crate::task::TaskArtifactCache;
+use crate::task::run_report::{REPORT_FILE_ENV, REPORT_PARENT_ENV};
 use crate::task::task_cache::CommandInput;
 use crate::task::task_cache_sandbox::{self, SandboxUse};
 use crate::task::task_lock;
@@ -55,18 +56,19 @@ fn task_raw(has_values: bool, wants_raw: bool, task_wants_raw: bool, attended: b
 /// Push a failure onto `failed`, returning whether an earlier one was already
 /// there. See [`TaskExecutor::add_failed_task`].
 /// `filter_env` reads allowed names back from mise's own environment, which holds the report
-/// path of the `mise run` that started this one. `env` has that name only when the config or
-/// the task set it, so a name `env` lacks came from there and is dropped.
-pub(super) fn strip_inherited_report_file(
+/// path and the parent task of this `mise run`. `env` has those names only when mise, the config
+/// or the task set them, so a name `env` lacks came from there and is dropped.
+pub(super) fn strip_inherited_report_env(
     env: &BTreeMap<String, String>,
     filtered: &mut BTreeMap<String, String>,
 ) {
-    let report_env = crate::task::run_report::REPORT_FILE_ENV;
-    if !env
-        .keys()
-        .any(|key| mise_util::env::env_key_eq(key, report_env))
-    {
-        filtered.retain(|key, _| !mise_util::env::env_key_eq(key, report_env));
+    for report_env in [REPORT_FILE_ENV, REPORT_PARENT_ENV] {
+        if !env
+            .keys()
+            .any(|key| mise_util::env::env_key_eq(key, report_env))
+        {
+            filtered.retain(|key, _| !mise_util::env::env_key_eq(key, report_env));
+        }
     }
 }
 
@@ -155,7 +157,7 @@ impl TaskExecutor {
             // environment, which still holds inherited secrets. A task that receives
             // secrets has no artifact cache, so grants never reach command inputs.
             mise_util::env::strip_inherited_secrets_for_child(&mut filtered, &mut BTreeSet::new());
-            strip_inherited_report_file(resolved_env, &mut filtered);
+            strip_inherited_report_env(resolved_env, &mut filtered);
             filtered
         } else {
             resolved_env.clone()
@@ -474,7 +476,7 @@ impl TaskExecutor {
             // environment, which still holds inherited secrets. `env_remove`
             // cannot undo this because the runner sets `env` afterwards.
             mise_util::env::strip_inherited_secrets_for_child(&mut filtered, &mut BTreeSet::new());
-            strip_inherited_report_file(env, &mut filtered);
+            strip_inherited_report_env(env, &mut filtered);
             if let Some(dir) = sandbox_tmp {
                 filtered.insert("TMPDIR".to_string(), dir.to_string_lossy().into_owned());
             }

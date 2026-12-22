@@ -2,6 +2,7 @@ use crate::config::{Config, Settings};
 use crate::env_diff::EnvDiff;
 use crate::task::Task;
 use crate::task::TaskTemplateExtras;
+use crate::task::run_report::{REPORT_DIR_ENV, REPORT_FILE_ENV, REPORT_PARENT_ENV};
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::task::task_tool_scope;
 use crate::toolset::env_cache::CachedEnv;
@@ -43,6 +44,7 @@ impl TaskExecutor {
         config: &Arc<Config>,
         task: &Task,
         otel_span_cx: Option<&opentelemetry::trace::SpanContext>,
+        report_id: Option<usize>,
     ) -> Result<PreparedTaskContext> {
         let mut tools = self.tool.clone();
         tools.extend(task.tool_args()?);
@@ -247,7 +249,7 @@ impl TaskExecutor {
         // The report this run writes is not the report of a `mise run` the task starts, which
         // would otherwise overwrite it. A value the config or the task's env sets is passed
         // on, even one equal to the inherited value.
-        let report_env = crate::task::run_report::REPORT_FILE_ENV;
+        let report_env = REPORT_FILE_ENV;
         if std::env::var_os(report_env).is_some()
             && !env_keys
                 .mise
@@ -256,6 +258,36 @@ impl TaskExecutor {
         {
             env.retain(|key, _| !mise_util::env::env_key_eq(key, report_env));
             env_remove.insert(report_env.to_string());
+        }
+        // A `mise run` the task starts writes a report of its own in the same directory, which
+        // it may not see as this run does, so it gets an absolute path. A value the config or
+        // the task sets is passed on here too.
+        if let Some(dir) = self.run_report.as_ref().and_then(|report| report.dir())
+            && !env_keys
+                .mise
+                .iter()
+                .any(|key| mise_util::env::env_key_eq(key, REPORT_DIR_ENV))
+        {
+            Self::insert_env_excluded_from_nested_mise_diff(
+                &mut env,
+                &mut nested_mise_diff_exclude_keys,
+                REPORT_DIR_ENV,
+                task_env_path(dir),
+            );
+        }
+        // That report names this task as its parent. Without an ID to name, the parent of this
+        // run must not pass for the parent of that one.
+        let parent = self.run_report.as_ref().zip(report_id);
+        if let Some(parent) = parent.and_then(|(report, id)| report.parent_ref(id)) {
+            Self::insert_env_excluded_from_nested_mise_diff(
+                &mut env,
+                &mut nested_mise_diff_exclude_keys,
+                REPORT_PARENT_ENV,
+                parent,
+            );
+        } else if std::env::var_os(REPORT_PARENT_ENV).is_some() {
+            env.remove(REPORT_PARENT_ENV);
+            env_remove.insert(REPORT_PARENT_ENV.to_string());
         }
         if Settings::get().env_cache {
             let key = CachedEnv::ensure_encryption_key();

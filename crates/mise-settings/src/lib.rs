@@ -427,8 +427,12 @@ pub enum HttpCredentialScheme {
 /// mise matches these against fixed values, so an unknown one is rejected when
 /// settings load ([`Settings::validate_string_choices`]) and before
 /// `mise settings set` writes it ([`validate_setting_choice`]).
-pub const STRICT_CHOICE_SETTINGS: &[&str] =
-    &["lockfile_mode", "status.missing_tools", "windows_shim_mode"];
+pub const STRICT_CHOICE_SETTINGS: &[&str] = &[
+    "lockfile_mode",
+    "status.missing_tools",
+    "task.report_detail",
+    "windows_shim_mode",
+];
 
 /// Reject `value` for `key` when `key` is one of [`STRICT_CHOICE_SETTINGS`] and
 /// `value` is not one of its [`setting_choices`].

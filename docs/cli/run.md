@@ -110,6 +110,11 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
   Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
 
   **Environment Variable:** `MISE_TASK_REPORT_FILE`
+- **`--report-dir <DIR>`** — Write the JSON report of `--report-file` as a new file in this directory
+
+  Each run publishes one `.json` file under a name of its own, so runs that end at the same time do not overwrite each other, and a reader never sees an unfinished one. Every `mise run` that the tasks start does the same. Can be combined with `--report-file`. A dry run writes nothing.
+
+  **Environment Variable:** `MISE_TASK_REPORT_DIR`
 - **`--secrets <SECRET>`** — [experimental] Give the named tasks these secrets (comma-separated); their dependencies and subtasks do not get them
 
   Put this flag before the task name. Not allowed in safe mode.

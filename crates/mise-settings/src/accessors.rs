@@ -39,6 +39,7 @@ impl Settings {
                 "status.missing_tools",
                 Some(self.status.missing_tools.as_str()),
             ),
+            ("task.report_detail", Some(self.task.report_detail.as_str())),
             ("windows_shim_mode", Some(self.windows_shim_mode.as_str())),
         ] {
             if let Some(value) = value {

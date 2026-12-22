@@ -10327,6 +10327,14 @@ Written on success, failure, Ctrl\-C and `\-\-timeout`. Each task gets a status 
 \fIEnvironment: \fR\fBMISE_TASK_REPORT_FILE\fR
 .RE
 .TP
+\fB\-\-report\-dir\fR \fI<DIR>\fR
+Write the JSON report of `\-\-report\-file` as a new file in this directory
+
+Each run publishes one `.json` file under a name of its own, so runs that end at the same time do not overwrite each other, and a reader never sees an unfinished one. Every `mise run` that the tasks start does the same. Can be combined with `\-\-report\-file`. A dry run writes nothing.
+.RS
+\fIEnvironment: \fR\fBMISE_TASK_REPORT_DIR\fR
+.RE
+.TP
 \fB\-\-secrets\fR \fI<SECRET>\fR
 [experimental] Give the named tasks these secrets (comma\-separated); their dependencies and subtasks do not get them
 
