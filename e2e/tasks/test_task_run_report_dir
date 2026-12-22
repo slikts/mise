@@ -12,6 +12,10 @@ run = "true"
 [tasks.bad]
 run = "exit 3"
 
+# Starts a mise run that cannot write in the report directory, as in a sandbox.
+[tasks.blocks]
+run = "touch blocked && mise run leaf && rm blocked"
+
 # Starts a mise run in another directory, where a relative path means something else.
 [tasks.outer]
 dir = "sub"
@@ -65,6 +69,12 @@ mise run --report-dir dry --dry-run leaf
 assert "test -e dry && echo exists || echo missing" "missing"
 mise run --report-dir dry dry
 assert "count dry" "1"
+
+# A nested run that cannot write its report still passes: only the outer one was asked for it.
+assert_contains "mise run --report-dir blocked blocks 2>&1" "failed to write"
+assert "count blocked" "1"
+touch taken
+assert_fail "mise run --report-dir taken leaf" "failed to write"
 
 # A failed run is in the directory too, the same as in the file.
 assert_fail "mise run --report-dir both --report-file both.json bad"

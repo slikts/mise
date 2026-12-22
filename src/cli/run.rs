@@ -1527,11 +1527,16 @@ impl Run {
         if report_path.is_none() && report_dir.is_none() {
             return self.run_tasks(None).await;
         }
+        // A task that starts this run passes the directory on in its environment.
+        let dir_inherited = std::env::var_os("MISE_TASK_NAME").is_some()
+            && report_dir.as_ref().map(|dir| dir.as_os_str())
+                == std::env::var_os(crate::task::run_report::REPORT_DIR_ENV).as_deref();
         // Resolved now, against the directory the run was started from.
         let cwd = std::env::current_dir()?;
         let report = RunReport::new()
             .with_graph(Settings::get().task.report_detail == "graph")
-            .with_dir(report_dir.map(|dir| cwd.join(dir)));
+            .with_dir(report_dir.map(|dir| cwd.join(dir)))
+            .with_dir_inherited(dir_inherited);
         let report = Arc::new(report);
         self.run_report = Some(report.clone());
         // Writes on drop too, for a Ctrl-C that drops this future before it returns.

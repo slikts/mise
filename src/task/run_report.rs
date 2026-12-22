@@ -143,6 +143,8 @@ pub struct RunReport {
     graph: bool,
     /// `--report-dir`.
     dir: Option<PathBuf>,
+    /// The run got the directory from the task that started it.
+    dir_inherited: bool,
 }
 
 #[derive(Serialize)]
@@ -230,6 +232,7 @@ impl RunReport {
             run_id: uuid::Uuid::new_v4().to_string(),
             graph: false,
             dir: None,
+            dir_inherited: false,
         }
     }
 
@@ -242,6 +245,13 @@ impl RunReport {
     /// Publishes the report in `dir`, an absolute path, under a name no other run uses.
     pub fn with_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.dir = dir;
+        self
+    }
+
+    /// Only warns when the report cannot be written in the directory. Nobody asked the run for
+    /// that report, and the task that started it may be in a sandbox that denies the write.
+    pub fn with_dir_inherited(mut self, inherited: bool) -> Self {
+        self.dir_inherited = inherited;
         self
     }
 
@@ -486,9 +496,16 @@ impl RunReport {
             return Ok(());
         };
         let path = dir.join(format!("{}.json", self.run_id));
-        crate::file::create_dir_all(dir)
+        let written = crate::file::create_dir_all(dir)
             .and_then(|_| crate::file::write_atomic(&path, json))
-            .wrap_err_with(|| format!("failed to write {}", display_path(&path)))
+            .wrap_err_with(|| format!("failed to write {}", display_path(&path)));
+        match written {
+            Err(err) if self.dir_inherited => {
+                warn!("{err:#}");
+                Ok(())
+            }
+            written => written,
+        }
     }
 }
 

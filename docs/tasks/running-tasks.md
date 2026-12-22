@@ -379,6 +379,10 @@ same time and stays private to the run that got it. A `--dry-run` writes nothing
 in the directory. With `--at`, the run in the temporary worktree writes the
 report, so there is one file for it, not two.
 
+A run fails when it cannot write the report you asked for. One that a task
+starts only warns, because the task may be in a
+[sandbox](/sandboxing.html) that denies the write.
+
 #### Graph detail
 
 When two tasks run the same task, a report lists it twice without saying which
