@@ -360,6 +360,90 @@ Arguments are redacted like the terminal output, including the values of
 change means a
 field changed meaning; new fields can appear without one.
 
+#### Report directory
+
+`--report-dir <DIR>`, or `MISE_TASK_REPORT_DIR`, writes the report as a new
+`.json` file in a directory instead. Every run picks a name no other run uses,
+so runs that go on at the same time do not overwrite each other, and a file
+appears only once it is complete. mise creates the directory. A program that
+reads it lists `*.json` and ignores the rest: a file still being written has a
+name that starts with `.` and does not end in `.json`.
+
+```sh
+mise run --report-dir reports test
+```
+
+A `mise run` that a task starts writes its own report in the same directory,
+whether you used the flag or the variable. `--report-file` can be used at the
+same time and stays private to the run that got it. A `--dry-run` writes nothing
+in the directory. With `--at`, the run in the temporary worktree writes the
+report, so there is one file for it, not two.
+
+#### Graph detail
+
+When two tasks run the same task, a report lists it twice without saying which
+one started which. Set
+[`task.report_detail`](/configuration/settings.html#task.report_detail) to
+`graph` to see that:
+
+```sh
+MISE_TASK_REPORT_DETAIL=graph mise run --report-file run.json verify
+```
+
+Each task then has an integer `id`, unique in the report, and a `provenance`:
+
+```json
+{
+  "id": 3,
+  "name": "check",
+  "status": "failed",
+  "provenance": {
+    "parent": 1,
+    "tags": ["ci"],
+    "config_source": "/src/app/mise.toml",
+    "dir": "/src/app",
+    "cache": { "cache_key": null, "restored": false }
+  }
+}
+```
+
+- `parent` is the task whose `run` started this one, directly or as a dependency
+  of what it started. It is `null` for the tasks you named and their
+  dependencies.
+- `config_source` is the file that defines the task, and `dir` the directory it
+  runs in, or `null` when mise did not get as far as resolving it.
+- `cache.cache_key` is the key of the [artifact cache](/tasks/caching.html)
+  lookup, or `null` without one. It identifies the inputs, not the output: a
+  forced run can produce something else under the same key. `cache.restored` is
+  `true` when the result came from the cache.
+
+The report itself gets a `provenance` with the `edges` between the tasks:
+
+```json
+{
+  "run_id": "0b9e1f0c-6a0e-4d0e-8f43-5f3c1c1f7a55",
+  "parent": null,
+  "edges": [
+    { "from": 1, "kind": "run", "to": 3, "resolution": "scheduled" },
+    { "from": 2, "kind": "run", "to": 5, "resolution": "scheduled" },
+    { "from": 2, "kind": "run", "to": 5, "resolution": "completed_earlier" }
+  ]
+}
+```
+
+An edge goes from the task that declares it to its target, and `kind` is
+`depends`, `depends_post`, `wait_for` or `run`. A `completed_earlier` target did
+not run again, because the task that asked for it had already seen it finish. If
+mise cannot tell which task that was, `to` is `null` and `to_task` is its name.
+
+`run_id` is unique to the run. When a task starts another `mise run` and both
+reports have graph detail, `parent` of the inner report is
+`<run_id>:<id>` of that task.
+
+A retried task is one entry with one `id`. Graph detail redacts task names, tags
+and paths like arguments. It does not include commands, environment variables or
+file contents.
+
 ## Output
 
 When tasks run in parallel, mise labels each output line with the task name
