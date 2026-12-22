@@ -127,6 +127,19 @@ assert "jq -r '[.status, .tasks[0].name, .tasks[0].status] | @tsv' ../reports/ti
 assert_fail "mise run --at HEAD~1 --report-file '$report' --at-setup 'exit 8' hi" "--at-setup command failed"
 assert "jq -r '[.status, (.tasks | length)] | @tsv' '$report'" $'failed\t0'
 
+# A report directory gets the one report of the worktree's run, and a relative one is the
+# caller's. The report file can be used with it.
+assert "mise run --at HEAD~1 --report-dir ../reports/dir --report-file '$report' hi" "version-one"
+assert "ls ../reports/dir | wc -l | tr -d ' '" "1"
+assert_json "jq -s '.[0] == .[1]' '$report' ../reports/dir/*.json" "true"
+assert 'MISE_TASK_REPORT_DIR=../reports/failed mise run --at HEAD~1 fail || echo exit=$?' "exit=7"
+assert "jq -r '.tasks[0] | [.name, .status, .exit_code] | @tsv' ../reports/failed/*.json" $'fail\tfailed\t7'
+
+# When setup stops the run before the worktree's run starts, the directory still gets a report.
+# A mise run in setup is a run of its own there.
+assert_fail "mise run --at HEAD~1 --report-dir ../reports/setup --at-setup 'mise run hi && exit 8' hi" "--at-setup command failed"
+assert_json "jq -cs '[.[] | [.status, (.tasks | length)]] | sort' ../reports/setup/*.json" '[["failed", 0], ["passed", 1]]'
+
 # Config above the worktree is not REV's and is not looked up: neither in the
 # temporary directory nor in the state directory that holds the worktrees.
 # Both of these are untrusted and would stop the run.

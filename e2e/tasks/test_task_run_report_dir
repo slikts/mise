@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p sub
+cat <<'TOML' >mise.toml
+[settings]
+experimental = true
+
+[tasks.leaf]
+run = "true"
+
+[tasks.bad]
+run = "exit 3"
+
+# Starts a mise run in another directory, where a relative path means something else.
+[tasks.outer]
+dir = "sub"
+run = "mise run leaf"
+
+[tasks.dry]
+run = "mise run --dry-run leaf"
+
+# Passes on its second attempt.
+[tasks.flaky]
+retry = 1
+run = 'test -e tried || { touch tried; exit 1; }'
+
+[tasks.needs-leaf]
+depends = ["leaf"]
+run = "true"
+
+[tasks.nests]
+run = [{ task = "flaky" }, { task = "leaf" }, { task = "needs-leaf" }]
+
+# The middle run has no graph detail, so it has no ID for the inner one to name.
+[tasks.basic-middle]
+run = "MISE_TASK_REPORT_DETAIL=basic mise run graph-inner"
+
+[tasks.graph-inner]
+run = "MISE_TASK_REPORT_DETAIL=graph mise run leaf"
+
+[tasks.parent-env]
+run = 'echo "parent=${MISE_TASK_REPORT_PARENT:-unset}"'
+TOML
+
+count() { find "$1" -mindepth 1 | wc -l | tr -d ' '; }
+# The reports in directory $1 as one array.
+all() { jq -s "$2" "$1"/*.json; }
+export -f count all
+
+# A relative directory is the caller's, for the nested run too.
+mise run --report-dir reports outer
+assert "count reports" "2"
+assert "test -e sub/reports && echo exists || echo missing" "missing"
+assert_json "all reports '[.[].tasks[].name] | sort'" '["leaf", "outer"]'
+# Without graph detail there is nothing to link them.
+assert_json "all reports 'map(has(\"provenance\"))'" '[false, false]'
+
+# The variable does the same for a bare `mise <task>`.
+MISE_TASK_REPORT_DIR=bare mise leaf
+assert "count bare" "1"
+
+# A dry run writes nothing, and a task may start one.
+mise run --report-dir dry --dry-run leaf
+assert "test -e dry && echo exists || echo missing" "missing"
+mise run --report-dir dry dry
+assert "count dry" "1"
+
+# A failed run is in the directory too, the same as in the file.
+assert_fail "mise run --report-dir both --report-file both.json bad"
+assert "count both" "1"
+assert_json "jq -s '.[0] == .[1]' both.json both/*.json" 'true'
+
+# A nested task keeps its entry through a retry, and a dependency that the caller already ran
+# is that run of it.
+MISE_TASK_REPORT_DETAIL=graph mise run --report-file nests.json nests
+assert_json "jq -c '[.tasks[] | [.id, .name, .status, .provenance.parent]]' nests.json" '[
+  [0, "nests", "passed", null],
+  [1, "flaky", "flaky", 0],
+  [2, "leaf", "passed", 0],
+  [3, "needs-leaf", "passed", 0]
+]'
+assert_json "jq -c '[.provenance.edges[] | [.from, .kind, .to, .resolution]]' nests.json" '[
+  [0, "run", 1, "scheduled"],
+  [0, "run", 2, "scheduled"],
+  [0, "run", 3, "scheduled"],
+  [3, "depends", 2, "completed_earlier"]
+]'
+
+# The parent of a run is the task that started it, not one further out.
+MISE_TASK_REPORT_DETAIL=graph mise run --report-dir levels basic-middle
+assert "count levels" "3"
+assert_json "all levels 'map(select(.tasks[0].name == \"leaf\") | .provenance.parent)'" '[null]'
+
+# Nor does a sandbox that lets MISE_* through bring back the outer parent.
+assert_contains "MISE_TASK_REPORT_PARENT=outer:9 mise run --deny-env --allow-env 'MISE_*' parent-env" "parent=unset"
+
+# An unknown level is an error, not a report without the detail that was asked for.
+assert_fail "MISE_TASK_REPORT_DETAIL=grph mise run --report-file typo.json leaf" "invalid task.report_detail value"
