@@ -93,6 +93,11 @@ retries = { backoff = "fixed", count = 1, delay = "1s" }
 filter = 'test(/cli::((command_effects|mcp|usage)::tests|docs_commands)::/)'
 slow-timeout = { period = "500ms", terminate-after = 4 }
 
+# These comparisons start an MCP server and multiple CLI processes per test.
+[[profile.ci.overrides]]
+filter = 'binary(mcp_inspection)'
+slow-timeout = { period = "5s", terminate-after = 3 }
+
 # This binary-level integration test performs a network-backed, first-run
 # node-gyp bootstrap, so keep a bounded but realistic cold-cache ceiling.
 [[profile.ci.overrides]]

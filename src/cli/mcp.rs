@@ -9,9 +9,10 @@ use rmcp::{
     handler::server::{ServerHandler, tool::ToolRouter, wrapper::Parameters},
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
-        ErrorData, Implementation, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-        ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-        Resource, ResourceContents, ServerCapabilities, ServerConfig,
+        ErrorData, Implementation, ListResourceTemplatesResult, ListResourcesResult,
+        ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
+        ServerCapabilities, ServerConfig,
     },
     schemars::JsonSchema,
     service::RequestContext,
@@ -36,6 +37,16 @@ use std::sync::Arc;
 /// - mise://tasks: task definitions, including monorepo subproject tasks
 /// - mise://env: environment variables
 /// - mise://config: loaded config files and the project root
+/// - mise://task?name=NAME: one task, as `mise tasks info --json NAME` prints it
+/// - mise://plan?name=NAME&args=ARG: `mise tasks plan --json NAME -- ARG`
+///   (experimental; repeat args for each argument)
+/// - mise://history: per-task run summaries, as `mise tasks history --summary`
+/// - mise://watch: the files and patterns the loaded config depends on
+/// - mise://env-sources: the file that sets each config environment variable
+/// - mise://settings: `mise settings ls --all --json-extended`
+/// - mise://usage: mise's usage spec, as KDL text
+///
+/// task and plan take a name exactly as mise://tasks lists it.
 ///
 /// Environment resources contain real values, including secrets.
 ///
@@ -108,6 +119,57 @@ fn json_result(value: Value) -> std::result::Result<CallToolResult, ErrorData> {
         data: None,
     })?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+/// The error for a resource read that failed while it tried to `what`.
+fn failed(what: &'static str) -> impl Fn(eyre::Report) -> ErrorData {
+    move |e| ErrorData {
+        code: ErrorCode::INTERNAL_ERROR,
+        message: Cow::Owned(format!("Failed to {what}: {e:#}")),
+        data: None,
+    }
+}
+
+fn text_resource(uri: &str, mime_type: &str, text: String) -> ReadResourceResponse {
+    ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+        uri: uri.to_string(),
+        mime_type: Some(mime_type.to_string()),
+        text,
+        meta: None,
+    }])
+    .into()
+}
+
+/// `value` as the pretty JSON its command prints.
+fn json_resource(uri: &str, value: &impl Serialize) -> ReadResourceResponse {
+    text_resource(
+        uri,
+        "application/json",
+        serde_json::to_string_pretty(value).unwrap(),
+    )
+}
+
+/// The task name and arguments of a `mise://task{?name}` or `mise://plan{?name,args*}` URI:
+/// exactly one non-empty `name`, and for a plan any number of `args`, each one argument as if
+/// it followed `--`.
+fn task_query(url: &url::Url, plan: bool) -> std::result::Result<(String, Vec<String>), ErrorData> {
+    let invalid = |message: String| Err(ErrorData::invalid_params(message, None));
+    if !url.path().is_empty() || url.fragment().is_some() {
+        return invalid(format!("{url}: expected no path or fragment"));
+    }
+    let mut names = vec![];
+    let mut args = vec![];
+    for (key, value) in url.query_pairs() {
+        match &*key {
+            "name" => names.push(value.into_owned()),
+            "args" if plan => args.push(value.into_owned()),
+            _ => return invalid(format!("{url}: unsupported parameter {key:?}")),
+        }
+    }
+    match names.as_slice() {
+        [name] if !name.is_empty() => Ok((name.clone(), args)),
+        _ => invalid(format!("{url}: expected exactly one non-empty name")),
+    }
 }
 
 /// A child `mise` with no terminal: output is captured, and the child is
@@ -421,6 +483,11 @@ impl ServerHandler for MiseServer {
             Resource::new("mise://tasks", "Available Tasks"),
             Resource::new("mise://env", "Environment Variables"),
             Resource::new("mise://config", "Configuration"),
+            Resource::new("mise://history", "Task History Summary"),
+            Resource::new("mise://watch", "Watched Files"),
+            Resource::new("mise://env-sources", "Environment Variable Sources"),
+            Resource::new("mise://settings", "Settings"),
+            Resource::new("mise://usage", "Usage Spec").with_mime_type("text/plain"),
         ];
 
         Ok(ListResourcesResult::with_all_items(resources))
@@ -667,12 +734,102 @@ impl ServerHandler for MiseServer {
 
                 Ok(ReadResourceResult::new(contents).into())
             }
+            ("mise", Some(name @ ("task" | "plan"))) => {
+                let plan = name == "plan";
+                let (task, args) = task_query(&url, plan)?;
+                let config = Config::get().await.map_err(failed("load config"))?;
+                // The exact key `mise://tasks` lists, never an alias, pattern or script path.
+                let ctx = crate::task::TaskLoadContext::all();
+                let tasks = config
+                    .tasks_with_context(Some(&ctx))
+                    .await
+                    .map_err(failed("load tasks"))?;
+                let Some(task) = tasks.get(&task).cloned() else {
+                    return Err(ErrorData::resource_not_found(
+                        format!("No task named {task:?} in mise://tasks"),
+                        None,
+                    ));
+                };
+                if plan {
+                    let plan = super::tasks::plan::TasksPlan::plan_task(&config, task, args)
+                        .await
+                        .map_err(failed("plan task"))?;
+                    return Ok(json_resource(&params.uri, &plan));
+                }
+                let task = super::tasks::info::fetched(&config, task)
+                    .await
+                    .map_err(failed("fetch task"))?;
+                let definition = super::tasks::info::TasksInfo::definition(&config, &task)
+                    .await
+                    .map_err(failed("describe task"))?;
+                Ok(json_resource(&params.uri, &definition))
+            }
+            ("mise", Some("history")) => {
+                let config = Config::get().await.map_err(failed("load config"))?;
+                let summaries = crate::task::task_history::TaskHistory::for_config(&config)
+                    .summaries(None)
+                    .map_err(failed("read task history"))?;
+                Ok(json_resource(&params.uri, &summaries))
+            }
+            ("mise", Some("watch")) => {
+                let config = Config::get().await.map_err(failed("load config"))?;
+                let watch_files = config
+                    .watch_files()
+                    .await
+                    .map_err(failed("list watch files"))?
+                    .into_iter()
+                    .map(|wf| json!({ "root": wf.root, "patterns": wf.patterns }))
+                    .collect_vec();
+                Ok(json_resource(
+                    &params.uri,
+                    &json!({ "watch_files": watch_files }),
+                ))
+            }
+            ("mise", Some("env-sources")) => {
+                let config = Config::get().await.map_err(failed("load config"))?;
+                let sources: serde_json::Map<_, _> = config
+                    .env_with_sources()
+                    .await
+                    .map_err(failed("load env"))?
+                    .iter()
+                    .map(|(name, (_value, source))| (name.clone(), json!(source)))
+                    .collect();
+                Ok(json_resource(&params.uri, &sources))
+            }
+            ("mise", Some("settings")) => {
+                let settings = super::settings::ls::SettingsLs::all_json_extended()
+                    .map_err(failed("list settings"))?;
+                Ok(json_resource(&params.uri, &settings))
+            }
+            ("mise", Some("usage")) => Ok(text_resource(
+                &params.uri,
+                "text/plain",
+                super::usage::Usage::text(),
+            )),
             _ => Err(ErrorData {
                 code: ErrorCode::RESOURCE_NOT_FOUND,
                 message: Cow::Owned(format!("Unknown resource URI: {}", params.uri)),
                 data: None,
             }),
         }
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _pagination: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourceTemplatesResult, ErrorData> {
+        Ok(ListResourceTemplatesResult::with_all_items(vec![
+            ResourceTemplate::new("mise://task{?name}", "Task Definition")
+                .with_description("`mise tasks info --json <name>` for a name from mise://tasks")
+                .with_mime_type("application/json"),
+            ResourceTemplate::new("mise://plan{?name,args*}", "Task Plan")
+                .with_description(
+                    "`mise tasks plan --json <name> -- <args>...` for a name from mise://tasks \
+                     (experimental)",
+                )
+                .with_mime_type("application/json"),
+        ]))
     }
 
     async fn list_tools(
@@ -697,6 +854,9 @@ impl ServerHandler for MiseServer {
 impl Mcp {
     pub(crate) async fn run(self) -> Result<()> {
         eprintln!("Starting mise MCP server...");
+        // A client's read is not the user's consent: untrusted config fails to load instead of
+        // being trusted, even when `yes` would answer the prompt.
+        config::config_file::require_strict_trust();
 
         let server = MiseServer::new();
 
