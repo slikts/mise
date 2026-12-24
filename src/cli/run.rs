@@ -1528,16 +1528,19 @@ impl Run {
             return self.run_tasks(None).await;
         }
         // A task that starts this run marks the directory it passes on in its environment.
-        let dir_inherited = report_dir
-            .as_ref()
-            .zip(std::env::var_os(
-                crate::task::run_report::REPORT_DIR_INHERITED_ENV,
-            ))
-            .is_some_and(|(dir, inherited)| {
-                dir.as_os_str() == inherited
-                    && std::env::var_os(crate::task::run_report::REPORT_DIR_ENV).as_deref()
-                        == Some(inherited.as_os_str())
-            });
+        // Passing `--report-dir` on the command line is always explicit, even when it names the
+        // same path the task inherited.
+        let dir_inherited = !crate::cli::has_report_dir_flag(&env::ARGS.read().unwrap())
+            && report_dir
+                .as_ref()
+                .zip(std::env::var_os(
+                    crate::task::run_report::REPORT_DIR_INHERITED_ENV,
+                ))
+                .is_some_and(|(dir, inherited)| {
+                    dir.as_os_str() == inherited
+                        && std::env::var_os(crate::task::run_report::REPORT_DIR_ENV).as_deref()
+                            == Some(inherited.as_os_str())
+                });
         // Resolved now, against the directory the run was started from.
         let cwd = std::env::current_dir()?;
         let report = RunReport::new()
