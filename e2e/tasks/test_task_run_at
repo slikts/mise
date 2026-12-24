@@ -140,6 +140,11 @@ assert "jq -r '.tasks[0] | [.name, .status, .exit_code] | @tsv' ../reports/faile
 assert_fail "mise run --at HEAD~1 --report-dir ../reports/setup --at-setup 'mise run hi && exit 8' hi" "--at-setup command failed"
 assert_json "jq -cs '[.[] | [.status, (.tasks | length)]] | sort' ../reports/setup/*.json" '[["failed", 0], ["passed", 1]]'
 
+# `--report-dir ""` switches off an inherited directory for both `--at-setup` and the worktree child.
+mkdir ../reports/disabled
+assert "MISE_TASK_REPORT_DIR='$PWD/../reports/disabled' mise run --at HEAD~1 --report-dir '' --at-setup 'mise run hi >/dev/null' hi" "version-one"
+assert_empty "ls -A ../reports/disabled"
+
 # Config above the worktree is not REV's and is not looked up: neither in the
 # temporary directory nor in the state directory that holds the worktrees.
 # Both of these are untrusted and would stop the run.
@@ -267,3 +272,23 @@ assert_fail "MISE_PARANOID=1 mise run --at HEAD~1 hi" "Paranoid mode"
 assert_fail "MISE_PARANOID=config mise run --at HEAD~1 hi" "Paranoid mode"
 assert "git worktree list --porcelain | grep -c '^worktree '" "1"
 assert_empty "ls -A $MISE_STATE_DIR/run-at"
+
+# Report-directory inheritance when `mise run --at` is started from inside another task.
+cat <<'TOML' >>mise.toml
+
+[tasks.at-explicit-dir]
+run = "mise run --at HEAD~1 --report-dir ../reports/taken hi"
+
+[tasks.at-inherited-blocked]
+run = "touch ../reports/at-blocked && mise run --at HEAD~1 hi && rm ../reports/at-blocked"
+
+[tasks.at-disable-inherited]
+run = 'mise run --at HEAD~1 --report-dir "" --at-setup "mise run hi >/dev/null" hi'
+TOML
+touch ../reports/taken
+assert_fail "mise run at-explicit-dir" "failed to write"
+assert_fail "mise run --report-dir ../reports/outer at-explicit-dir" "failed to write"
+assert_contains "mise run --report-dir ../reports/at-blocked at-inherited-blocked 2>&1" "failed to write"
+assert "ls ../reports/at-blocked | wc -l | tr -d ' '" "1"
+assert_contains "mise run --report-dir ../reports/outer-disabled at-disable-inherited" "version-one"
+assert "ls ../reports/outer-disabled | wc -l | tr -d ' '" "1"

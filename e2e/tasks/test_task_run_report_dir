@@ -16,6 +16,19 @@ run = "exit 3"
 [tasks.blocks]
 run = "touch blocked && mise run leaf && rm blocked"
 
+# Explicitly asks for a report directory via env var inside a task.
+[tasks.explicit-env]
+run = "MISE_TASK_REPORT_DIR=taken mise run leaf"
+
+# Task env sets MISE_TASK_REPORT_DIR explicitly.
+[tasks.config-env]
+env = { MISE_TASK_REPORT_DIR = "taken" }
+run = "mise run leaf"
+
+# Switches off an inherited report directory for a nested run and its children.
+[tasks.disabled]
+run = 'mise run --report-dir "" outer'
+
 # Starts a mise run in another directory, where a relative path means something else.
 [tasks.outer]
 dir = "sub"
@@ -75,6 +88,24 @@ assert_contains "mise run --report-dir blocked blocks 2>&1" "failed to write"
 assert "count blocked" "1"
 touch taken
 assert_fail "mise run --report-dir taken leaf" "failed to write"
+
+# An explicit report directory inside a task still fails when it cannot be written,
+# whether passed on the command or set in task env, and with or without an outer directory.
+assert_fail "mise run explicit-env" "failed to write"
+assert_fail "mise run --report-dir reports-explicit explicit-env" "failed to write"
+assert_fail "mise run config-env" "failed to write"
+assert_fail "mise run --report-dir reports-config config-env" "failed to write"
+
+# `--report-dir ""` switches off an inherited directory for the nested run and its children.
+mise run --report-dir disabled-dir disabled
+assert "count disabled-dir" "1"
+mkdir disabled-sandbox
+MISE_TASK_REPORT_DIR="$PWD/disabled-sandbox" mise run --report-dir "" --deny-env --allow-env 'MISE_*' outer
+assert "count disabled-sandbox" "0"
+# A sandbox that allows MISE_* keeps the inherited mark alongside MISE_TASK_REPORT_DIR.
+rm -rf blocked
+assert_contains "mise run --report-dir blocked --deny-env --allow-env 'MISE_*' blocks 2>&1" "failed to write"
+assert "count blocked" "1"
 
 # A failed run is in the directory too, the same as in the file.
 assert_fail "mise run --report-dir both --report-file both.json bad"
