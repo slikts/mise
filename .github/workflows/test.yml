@@ -79,6 +79,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
+      # A cancelled run that finishes tearing down after a faster replacement
+      # run on the same commit can only turn a pass into a failure, never a
+      # failure into a pass, and a re-run clears it.
       - name: Fail when cancelled
         if: ${{ cancelled() }}
         run: |

@@ -53,8 +53,37 @@ jobs:
       # anything else on Namespace (trusted) or macos-latest.
       macos-self-hosted: ${{ steps.self-hosted-queue.outputs.macos-self-hosted || steps.macos-runner.outputs.macos-self-hosted }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # Re-running an older workflow run reuses its original event payload.
+      # Check the pull request's current base branch via the API before
+      # narrowing checks or dependency diffs; a mismatch, timeout, or API error
+      # falls back to full CI.
+      # Only API data is used here; nothing from the checkout runs with this token.
+      - name: Check pull request base branch
+        id: pr-base
         if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          base_matches=false
+          if current_base=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.base.ref') &&
+            [ -n "$current_base" ] && [ "$current_base" != "null" ]; then
+            if [ "$current_base" = "$EVENT_BASE_REF" ]; then
+              base_matches=true
+            else
+              echo "::warning::pull request base branch is now '$current_base' (event had '$EVENT_BASE_REF'); running full CI"
+            fi
+          else
+            echo "::warning::could not read the pull request's current base branch; running full CI"
+          fi
+          echo "matches=$base_matches" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'pull_request' && steps.pr-base.outputs.matches == 'true'
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -67,9 +96,10 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_MATCHES: ${{ steps.pr-base.outputs.matches }}
         run: |
           deps_changed=true
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "$BASE_MATCHES" = "true" ]; then
             deps_changed=false
             # Capture first so a failed diff fails the step instead of reading
             # as "no dependency changes".
@@ -212,34 +242,6 @@ jobs:
               echo "The oldest job queued for $label has waited $shown (<= ${MAX_WAIT_MINUTES}m): using the self-hosted runners"
             fi
           done
-
-      # Re-running an older workflow run reuses its original event payload.
-      # Check the pull request's current base branch via the API before
-      # narrowing checks; a mismatch, timeout, or API error falls back to full CI.
-      # Only API data is used here; nothing from the checkout runs with this token.
-      - name: Check pull request base branch
-        id: pr-base
-        if: github.event_name == 'pull_request'
-        continue-on-error: true
-        timeout-minutes: 1
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
-        run: |
-          base_matches=false
-          if current_base=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.base.ref') &&
-            [ -n "$current_base" ] && [ "$current_base" != "null" ]; then
-            if [ "$current_base" = "$EVENT_BASE_REF" ]; then
-              base_matches=true
-            else
-              echo "::warning::pull request base branch is now '$current_base' (event had '$EVENT_BASE_REF'); running full CI"
-            fi
-          else
-            echo "::warning::could not read the pull request's current base branch; running full CI"
-          fi
-          echo "matches=$base_matches" >> "$GITHUB_OUTPUT"
 
       # Only narrow a PR when the integration task covers the entire change.
       # The full matrix already runs all integration targets. This loads the
