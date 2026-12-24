@@ -16,6 +16,23 @@ run = "exit 3"
 [tasks.blocks]
 run = "touch blocked && mise run leaf && rm blocked"
 
+# Passes the inherited report directory explicitly on the command line.
+[tasks.explicit-same]
+run = 'touch blocked-same && mise run --report-dir "$MISE_TASK_REPORT_DIR" leaf && rm blocked-same'
+
+# Runs a nested mise through `mise x --deny-env --allow-env 'MISE_*'` while the dir is blocked.
+[tasks.blocks-exec]
+run = "touch blocked-exec && mise x --deny-env --allow-env 'MISE_*' -- mise run leaf && rm blocked-exec"
+
+# When MISE_TASK_REPORT_DIR is filtered out, a stray inherited marker must not survive.
+[tasks.explicit-after-strip]
+run = 'touch blocked-strip && MISE_TASK_REPORT_DIR="$PWD/blocked-strip" mise run leaf && rm blocked-strip'
+
+# Unsets MISE_TASK_REPORT_DIR in task env so nested runs write no report.
+[tasks.unset-env]
+env = { MISE_TASK_REPORT_DIR = false }
+run = "mise run leaf"
+
 # Explicitly asks for a report directory via env var inside a task.
 [tasks.explicit-env]
 run = "MISE_TASK_REPORT_DIR=taken mise run leaf"
@@ -106,6 +123,23 @@ assert "count disabled-sandbox" "0"
 rm -rf blocked
 assert_contains "mise run --report-dir blocked --deny-env --allow-env 'MISE_*' blocks 2>&1" "failed to write"
 assert "count blocked" "1"
+
+# Passing `--report-dir` on the command line is explicit even when it names the inherited directory.
+assert_fail "mise run --report-dir blocked-same explicit-same" "failed to write"
+rm -f blocked-same
+
+# `mise x --deny-env --allow-env 'MISE_*'` keeps the inherited mark with MISE_TASK_REPORT_DIR.
+assert_contains "mise run --report-dir blocked-exec blocks-exec 2>&1" "failed to write"
+assert "count blocked-exec" "1"
+
+# Filtering out MISE_TASK_REPORT_DIR also removes the inherited mark, so a later explicit
+# MISE_TASK_REPORT_DIR to the same path still fails when unwritable.
+assert_fail "mise run --report-dir blocked-strip --deny-env --allow-env '__MISE_*' explicit-after-strip" "failed to write"
+rm -f blocked-strip
+
+# `env = { MISE_TASK_REPORT_DIR = false }` switches off the report directory for nested runs.
+mise run --report-dir unset-dir unset-env
+assert "count unset-dir" "1"
 
 # A failed run is in the directory too, the same as in the file.
 assert_fail "mise run --report-dir both --report-file both.json bad"

@@ -284,6 +284,9 @@ run = "touch ../reports/at-blocked && mise run --at HEAD~1 hi && rm ../reports/a
 
 [tasks.at-disable-inherited]
 run = 'mise run --at HEAD~1 --report-dir "" --at-setup "mise run hi >/dev/null" hi'
+
+[tasks.at-explicit-same]
+run = 'touch ../reports/at-same && mise run --at HEAD~1 --report-dir "$MISE_TASK_REPORT_DIR" hi && rm ../reports/at-same'
 TOML
 touch ../reports/taken
 assert_fail "mise run at-explicit-dir" "failed to write"
@@ -292,3 +295,5 @@ assert_contains "mise run --report-dir ../reports/at-blocked at-inherited-blocke
 assert "ls ../reports/at-blocked | wc -l | tr -d ' '" "1"
 assert_contains "mise run --report-dir ../reports/outer-disabled at-disable-inherited" "version-one"
 assert "ls ../reports/outer-disabled | wc -l | tr -d ' '" "1"
+assert_fail "mise run --report-dir ../reports/at-same at-explicit-same" "failed to write"
+rm -f ../reports/at-same
