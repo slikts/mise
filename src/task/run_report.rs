@@ -24,18 +24,18 @@ use crate::Result;
 use crate::file::display_path;
 use crate::task::{Deps, Task, TaskEdgeKind, TaskKey, task_key};
 
-/// The env var that sets `mise run --report-file`. mise removes it from the environment of
-/// the tasks it runs, so a nested `mise run` does not overwrite the outer run's report.
-pub const REPORT_FILE_ENV: &str = "MISE_TASK_REPORT_FILE";
 /// The env var that sets `mise run --report-dir`. The tasks a run starts get it, as each
 /// nested `mise run` writes a file of its own there.
-pub const REPORT_DIR_ENV: &str = "MISE_TASK_REPORT_DIR";
+pub use mise_util::env::TASK_REPORT_DIR_ENV as REPORT_DIR_ENV;
 /// Set alongside [`REPORT_DIR_ENV`] to the same path when a task passes its report directory
 /// on, so the nested run knows it inherited the directory rather than being asked for it.
-pub const REPORT_DIR_INHERITED_ENV: &str = "__MISE_TASK_REPORT_DIR_INHERITED";
+pub use mise_util::env::TASK_REPORT_DIR_INHERITED_ENV as REPORT_DIR_INHERITED_ENV;
+/// The env var that sets `mise run --report-file`. mise removes it from the environment of
+/// the tasks it runs, so a nested `mise run` does not overwrite the outer run's report.
+pub use mise_util::env::TASK_REPORT_FILE_ENV as REPORT_FILE_ENV;
 /// `<run_id>:<id>` of the task that started this `mise run`. Set for the tasks of a run whose
 /// report has graph detail, and removed for those of any other, which have no ID to name.
-pub(crate) const REPORT_PARENT_ENV: &str = "MISE_TASK_REPORT_PARENT";
+pub(crate) use mise_util::env::TASK_REPORT_PARENT_ENV as REPORT_PARENT_ENV;
 
 /// Bumped when a field changes meaning or goes away; new fields do not bump it.
 const REPORT_VERSION: u32 = 1;

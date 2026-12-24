@@ -4,9 +4,7 @@ use crate::duration;
 use crate::file::display_path;
 use crate::sandbox::SandboxConfig;
 use crate::task::TaskArtifactCache;
-use crate::task::run_report::{
-    REPORT_DIR_ENV, REPORT_DIR_INHERITED_ENV, REPORT_FILE_ENV, REPORT_PARENT_ENV,
-};
+use crate::task::run_report::REPORT_DIR_INHERITED_ENV;
 use crate::task::task_cache::CommandInput;
 use crate::task::task_cache_sandbox::{self, SandboxUse};
 use crate::task::task_lock;
@@ -64,12 +62,7 @@ pub(super) fn strip_inherited_report_env(
     env: &BTreeMap<String, String>,
     filtered: &mut BTreeMap<String, String>,
 ) {
-    for report_env in [
-        REPORT_FILE_ENV,
-        REPORT_DIR_ENV,
-        REPORT_DIR_INHERITED_ENV,
-        REPORT_PARENT_ENV,
-    ] {
+    for report_env in mise_util::env::TASK_REPORT_ENV_VARS {
         if !env
             .keys()
             .any(|key| mise_util::env::env_key_eq(key, report_env))
@@ -77,13 +70,11 @@ pub(super) fn strip_inherited_report_env(
             filtered.retain(|key, _| !mise_util::env::env_key_eq(key, report_env));
         }
     }
-    if filtered
-        .keys()
-        .any(|key| mise_util::env::env_key_eq(key, REPORT_DIR_ENV))
-        && let Some(inherited) = env.get(REPORT_DIR_INHERITED_ENV)
-    {
-        filtered.insert(REPORT_DIR_INHERITED_ENV.to_string(), inherited.clone());
-    }
+    let inherited = env
+        .iter()
+        .find(|(k, _)| mise_util::env::env_key_eq(k, REPORT_DIR_INHERITED_ENV))
+        .map(|(_, v)| v.as_str());
+    mise_util::env::sync_report_dir_inherited_marker(inherited, filtered);
 }
 
 impl TaskExecutor {
@@ -1035,5 +1026,35 @@ mod tests {
             .map(|p| format!("{p:?}"))
             .collect();
         assert!(keys.iter().all(|k| !k.contains("DEPLOY_KEY")), "{keys:?}");
+    }
+
+    #[test]
+    fn strip_inherited_report_env_pairs_dir_and_marker() {
+        use crate::task::run_report::REPORT_DIR_ENV;
+
+        let env = BTreeMap::from([
+            (REPORT_DIR_ENV.to_string(), "/tmp/reports".to_string()),
+            (
+                REPORT_DIR_INHERITED_ENV.to_string(),
+                "/tmp/reports".to_string(),
+            ),
+        ]);
+
+        // Kept directory carries the matching inherited marker along.
+        let mut kept_dir =
+            BTreeMap::from([(REPORT_DIR_ENV.to_string(), "/tmp/reports".to_string())]);
+        strip_inherited_report_env(&env, &mut kept_dir);
+        assert_eq!(
+            kept_dir.get(REPORT_DIR_INHERITED_ENV).map(String::as_str),
+            Some("/tmp/reports")
+        );
+
+        // Filtered-out directory drops the stray inherited marker too.
+        let mut marker_only = BTreeMap::from([(
+            REPORT_DIR_INHERITED_ENV.to_string(),
+            "/tmp/reports".to_string(),
+        )]);
+        strip_inherited_report_env(&env, &mut marker_only);
+        assert!(!marker_only.contains_key(REPORT_DIR_INHERITED_ENV));
     }
 }

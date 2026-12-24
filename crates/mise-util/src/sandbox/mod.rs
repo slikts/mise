@@ -604,6 +604,18 @@ impl SandboxConfig {
         // An allowed variable that holds the GitHub OAuth token mise exported
         // stays bound to its host for a mise the sandboxed command runs.
         crate::github::oauth::keep_export_marker(env, &mut filtered);
+        // Keep the inherited-report-dir marker paired with MISE_TASK_REPORT_DIR:
+        // both stay when the sandbox lets the directory through, and neither stays
+        // when the directory was filtered out.
+        let inherited_report_dir = env
+            .iter()
+            .find(|(k, _)| same_env_key(k, crate::env::TASK_REPORT_DIR_INHERITED_ENV))
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var(crate::env::TASK_REPORT_DIR_INHERITED_ENV).ok());
+        crate::env::sync_report_dir_inherited_marker(
+            inherited_report_dir.as_deref(),
+            &mut filtered,
+        );
         filtered
     }
 
@@ -1232,6 +1244,55 @@ mod tests {
         let marker = one.get(EXPORT_MARKER_ENV).expect("the marker is kept");
         assert!(marker.ends_with(":GITHUB_TOKEN:api.github.com"), "{marker}");
         assert!(!marker.contains("MISE_GITHUB_TOKEN"), "{marker}");
+    }
+
+    #[test]
+    fn test_filter_env_keeps_and_drops_report_dir_marker_with_its_dir() {
+        use crate::env::{TASK_REPORT_DIR_ENV, TASK_REPORT_DIR_INHERITED_ENV};
+
+        let mut env = BTreeMap::new();
+        env.insert(TASK_REPORT_DIR_ENV.to_string(), "/tmp/reports".to_string());
+        env.insert(
+            TASK_REPORT_DIR_INHERITED_ENV.to_string(),
+            "/tmp/reports".to_string(),
+        );
+
+        // Allowing MISE_* keeps MISE_TASK_REPORT_DIR and must carry the marker along.
+        let allow_mise = SandboxConfig {
+            deny_env: true,
+            allow_env: vec!["MISE_*".to_string()],
+            ..Default::default()
+        };
+        let filtered = allow_mise.filter_env(&env);
+        assert_eq!(
+            filtered.get(TASK_REPORT_DIR_ENV).map(String::as_str),
+            Some("/tmp/reports")
+        );
+        assert_eq!(
+            filtered
+                .get(TASK_REPORT_DIR_INHERITED_ENV)
+                .map(String::as_str),
+            Some("/tmp/reports")
+        );
+
+        // Allowing only __MISE_* drops MISE_TASK_REPORT_DIR and must drop the stray marker too.
+        let allow_marker_only = SandboxConfig {
+            deny_env: true,
+            allow_env: vec!["__MISE_*".to_string()],
+            ..Default::default()
+        };
+        let filtered = allow_marker_only.filter_env(&env);
+        assert!(!filtered.contains_key(TASK_REPORT_DIR_ENV));
+        assert!(!filtered.contains_key(TASK_REPORT_DIR_INHERITED_ENV));
+
+        // A mismatched directory is explicit and must not keep an old marker.
+        env.insert(TASK_REPORT_DIR_ENV.to_string(), "/tmp/other".to_string());
+        let filtered = allow_mise.filter_env(&env);
+        assert_eq!(
+            filtered.get(TASK_REPORT_DIR_ENV).map(String::as_str),
+            Some("/tmp/other")
+        );
+        assert!(!filtered.contains_key(TASK_REPORT_DIR_INHERITED_ENV));
     }
 
     #[test]

@@ -54,6 +54,14 @@ fn strip_inherited_secrets(command: &mut Command, keys: &BTreeSet<String>) {
     }
 }
 
+/// Keep a run's report settings from leaking into a long-lived pitchfork
+/// supervisor, which would otherwise pass them on to later daemons.
+fn strip_task_report_env(command: &mut Command) {
+    for k in mise_util::env::TASK_REPORT_ENV_VARS {
+        command.env_remove(k);
+    }
+}
+
 /// Whether something already listens on this loopback port, on either family.
 /// Binding is what a daemon would do next, so a failure to bind is the same
 /// answer it would get. A daemon may bind `::1` instead of `127.0.0.1`, and an
@@ -390,6 +398,7 @@ impl Runtime {
             .current_dir(root)
             .kill_on_drop(true);
         strip_inherited_secrets(&mut command, &mise_util::env::INHERITED_SECRET_KEYS);
+        strip_task_report_env(&mut command);
         Ok(tokio::time::timeout(Duration::from_secs(15), command.output()).await??)
     }
 
@@ -868,7 +877,10 @@ impl Runtime {
             .env_remove("PITCHFORK_CONFIG")
             .current_dir(root)
             .raw(true);
-        for k in inherited_secret_env_names() {
+        for k in inherited_secret_env_names()
+            .into_iter()
+            .chain(mise_util::env::TASK_REPORT_ENV_VARS.iter().copied())
+        {
             runner = runner.env_remove(k);
         }
         runner.with_pass_signals();
@@ -1283,6 +1295,59 @@ mod tests {
         let out = String::from_utf8_lossy(&out.stdout);
         assert!(!out.lines().any(|l| l.starts_with("FOO=")));
         assert!(out.lines().any(|l| l == "KEEP=x"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn task_report_env_is_removed_from_pitchfork_commands() {
+        let mut env = EnvMap::default();
+        env.insert("MISE_TASK_REPORT_FILE".into(), "/tmp/report.json".into());
+        env.insert("MISE_TASK_REPORT_DIR".into(), "/tmp/reports".into());
+        env.insert(
+            "__MISE_TASK_REPORT_DIR_INHERITED".into(),
+            "/tmp/reports".into(),
+        );
+        env.insert("MISE_TASK_REPORT_PARENT".into(), "run:1".into());
+        env.insert("KEEP_ME".into(), "1".into());
+        let root = std::env::temp_dir();
+
+        let runtime = Runtime {
+            bin: PathBuf::from("/usr/bin/env"),
+            env: env.clone(),
+        };
+        let out = runtime.raw_output(&root, &[]).await.unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for key in [
+            "MISE_TASK_REPORT_FILE",
+            "MISE_TASK_REPORT_DIR",
+            "__MISE_TASK_REPORT_DIR_INHERITED",
+            "MISE_TASK_REPORT_PARENT",
+        ] {
+            assert!(
+                !stdout.lines().any(|l| l.starts_with(&format!("{key}="))),
+                "raw_output leaked {key}: {stdout}"
+            );
+        }
+        assert!(stdout.lines().any(|l| l == "KEEP_ME=1"), "{stdout}");
+
+        let sh = Runtime {
+            bin: PathBuf::from("/bin/sh"),
+            env,
+        };
+        sh.exec(
+            &root,
+            vec![
+                "-c".into(),
+                "test -z \"${MISE_TASK_REPORT_FILE:-}\" \
+                 && test -z \"${MISE_TASK_REPORT_DIR:-}\" \
+                 && test -z \"${__MISE_TASK_REPORT_DIR_INHERITED:-}\" \
+                 && test -z \"${MISE_TASK_REPORT_PARENT:-}\" \
+                 && test \"${KEEP_ME:-}\" = 1"
+                    .into(),
+            ],
+        )
+        .await
+        .expect("exec leaked task report env");
     }
 
     /// A failing pitchfork has already explained itself on the terminal, so the

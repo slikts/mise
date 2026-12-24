@@ -262,12 +262,16 @@ impl TaskExecutor {
             env_remove.insert(report_env.to_string());
         }
         // A `mise run` the task starts writes a report of its own in the same directory, which
-        // it may not see as this run does, so it gets an absolute path. A value the config or
-        // the task sets is passed on here too, without the inherited mark.
+        // it may not see as this run does, so it gets an absolute path. A value or unset
+        // (`MISE_TASK_REPORT_DIR = false`) the config or task declares wins, without the
+        // inherited mark.
         let report_dir_from_config = env_keys
             .mise
             .iter()
-            .any(|key| mise_util::env::env_key_eq(key, REPORT_DIR_ENV));
+            .any(|key| mise_util::env::env_key_eq(key, REPORT_DIR_ENV))
+            || env_remove
+                .iter()
+                .any(|key| mise_util::env::env_key_eq(key, REPORT_DIR_ENV));
         if let Some(dir) = self.run_report.as_ref().and_then(|report| report.dir())
             && !report_dir_from_config
         {
@@ -285,7 +289,12 @@ impl TaskExecutor {
                 dir,
             );
         } else {
-            if !report_dir_from_config && std::env::var_os(REPORT_DIR_ENV).is_some() {
+            if !report_dir_from_config
+                && (std::env::var_os(REPORT_DIR_ENV).is_some()
+                    || env
+                        .keys()
+                        .any(|key| mise_util::env::env_key_eq(key, REPORT_DIR_ENV)))
+            {
                 env.retain(|key, _| !mise_util::env::env_key_eq(key, REPORT_DIR_ENV));
                 env_remove.insert(REPORT_DIR_ENV.to_string());
             }
