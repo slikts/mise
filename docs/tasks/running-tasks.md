@@ -374,10 +374,12 @@ mise run --report-dir reports test
 ```
 
 A `mise run` that a task starts writes its own report in the same directory,
-whether you used the flag or the variable. `--report-file` can be used at the
-same time and stays private to the run that got it. A `--dry-run` writes nothing
-in the directory. With `--at`, the run in the temporary worktree writes the
-report, so there is one file for it, not two.
+whether you used the flag or the variable. The task itself does not see
+`MISE_TASK_REPORT_DIR` in its environment, unless your config or the task's
+`env` sets it: only a nested `mise run` uses the inherited directory.
+`--report-file` can be used at the same time and stays private to the run that
+got it. A `--dry-run` writes nothing in the directory. With `--at`, the run in
+the temporary worktree writes the report, so there is one file for it, not two.
 
 A run fails when it cannot write the report you asked for. One that inherits the
 directory from a task only warns, because the task may be in a
