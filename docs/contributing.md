@@ -181,9 +181,10 @@ shared module under `tests/` selects all integration targets.
 
 On a ready pull request, CI checks formatting and runs
 `test:integration --lint` when Mise selects only that task. This runs
-Clippy and the tests on the same targets. Other changes and inconclusive
-selections keep the full platform checks, which already include integration
-tests. The test workflow skips draft pull requests.
+Clippy and `cargo nextest` on the same targets under the CI time limits. Other
+changes and inconclusive selections keep the full platform checks, which
+already include integration tests. Draft pull requests skip the test jobs and
+fail `test-ci` until marked ready for review.
 
 ## Linting and formatting {#linting-and-formatting}
 

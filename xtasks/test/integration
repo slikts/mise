@@ -35,6 +35,8 @@ if [[ ${#targets[@]} -eq 0 ]]; then
 fi
 
 if [[ ${usage_lint:-false} == true ]]; then
-	cargo clippy --all-features -p mise "${targets[@]}" -- -D warnings
+	cargo clippy --all-features -p mise --ignore-rust-version "${targets[@]}" -- -D warnings
 fi
-exec cargo test --all-features -p mise "${targets[@]}" ${usage_filter:+"$usage_filter"}
+# NEXTEST_PROFILE lets CI pick `ci-shared` on shared runners, where the strict
+# ceilings are not a usable signal. Defaults to the strict `ci` profile.
+exec cargo nextest run --profile "${NEXTEST_PROFILE:-ci}" --all-features -p mise --ignore-rust-version --no-fail-fast "${targets[@]}" ${usage_filter:+"$usage_filter"}

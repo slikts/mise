@@ -729,6 +729,9 @@ jobs:
       # The mbx from mr-boxington-action, as in unit-macos.
       MISE_DISABLE_TOOLS: mr-boxington
       MISE_TASK_RUN_AUTO_INSTALL: "0"
+      # Match unit-macos: enforce the 1s nextest ceilings on dedicated runners,
+      # and log without killing on shared GitHub-hosted runners.
+      NEXTEST_PROFILE: ${{ inputs.trusted && 'ci' || 'ci-shared' }}
     steps:
       # The task compares the pull request's commits to pick the targets.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -755,7 +758,7 @@ jobs:
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           version: 2026.12.14
-          install: false
+          install_args: aqua:nextest-rs/nextest/cargo-nextest
           cache: false
       - run: rustup component add clippy rustfmt && cargo fmt --all -- --check
       - name: Lint and run the affected integration targets
