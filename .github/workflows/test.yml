@@ -7,8 +7,19 @@ on:
   pull_request:
     # Stacked PRs need the same platform checks before their base reaches main.
     branches: ["main", "codex/**"]
-    # Converting back to draft cancels the previous run in the same concurrency group.
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+    # `edited` re-runs checks when a PR is retargeted to another base branch;
+    # non-base edits re-run too so `test-ci` never concludes `skipped` over an
+    # earlier failure. `converted_to_draft` cancels an in-progress run and fails
+    # `test-ci` so an untested commit never carries a passing `skipped` status.
+    types:
+      [
+        opened,
+        reopened,
+        synchronize,
+        edited,
+        ready_for_review,
+        converted_to_draft,
+      ]
   workflow_dispatch:
   workflow_call:
     secrets:
@@ -58,9 +69,9 @@ jobs:
 
   test-ci:
     name: test-ci
-    if: >-
-      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
-      (always() && !cancelled() && needs.trusted.result != 'cancelled' && needs.untrusted.result != 'cancelled')
+    # Draft PRs still run this job (and fail it) so the required check never
+    # concludes `skipped`, which GitHub counts as passing.
+    if: ${{ always() && !cancelled() && needs.trusted.result != 'cancelled' && needs.untrusted.result != 'cancelled' }}
     permissions: {}
     needs: [trusted, untrusted]
     runs-on: ubuntu-latest
@@ -68,9 +79,14 @@ jobs:
     steps:
       - name: Check selected workflow result
         env:
+          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
           TRUSTED_RESULT: ${{ needs.trusted.result }}
           UNTRUSTED_RESULT: ${{ needs.untrusted.result }}
         run: |
+          if [[ "$IS_DRAFT" == true ]]; then
+            echo "Draft pull requests skip CI; mark the pull request ready for review to run checks."
+            exit 1
+          fi
           if [[ "$TRUSTED_RESULT" == success && "$UNTRUSTED_RESULT" == skipped ]] ||
              [[ "$TRUSTED_RESULT" == skipped && "$UNTRUSTED_RESULT" == success ]]; then
             exit 0
