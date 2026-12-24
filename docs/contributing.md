@@ -152,6 +152,7 @@ is defined. Tasks come from `tasks.toml`, file tasks under `xtasks/`, and the
 | `mise run lint-fix`           | `fix`, `format` | Applies hk's fixes                                                   |
 | `mise run test:unit`          |                 | `cargo test --all-features --workspace`                              |
 | `mise run test:e2e <pattern>` | `e`, `e2e`      | Builds, then runs the [E2E tests](#e2e-tests) you select             |
+| `mise run test:integration`   |                 | The Cargo integration targets in `tests/`                            |
 | `mise run test:crates-standalone` |             | `cargo check` on each workspace crate by itself, as crates.io builds it |
 | `mise run test:registry-add-bins` |             | Tests how the release adds top-level `bins` to the published registry files |
 | `mise run snapshots`          |                 | Accepts changed insta snapshots and deletes unreferenced ones        |
@@ -165,6 +166,25 @@ is defined. Tasks come from `tasks.toml`, file tasks under `xtasks/`, and the
 which is every E2E test except the `*_slow` ones. `mise run ci` runs
 `lint-fix`, `build`, and `test`, which is not what CI runs.
 `mise run release-plz` refuses to run outside GitHub Actions.
+
+Each test task declares the files it reads as `sources`, so
+[`mise run --affected`](/tasks/running-tasks.html#affected-tasks) runs only
+the ones your branch affects:
+
+```sh
+mise run --affected --affected-base origin/main test:unit ::: test:e2e ::: test:integration
+```
+
+When only top-level `tests/*.rs` files are added or modified, this runs
+just those Cargo integration targets. A deleted target or a change to a
+shared module under `tests/` selects all integration targets.
+
+On a ready pull request, CI checks formatting and runs
+`test:integration --lint` when Mise selects only that task. This runs
+Clippy and `cargo nextest` on the same targets under the CI time limits. Other
+changes and inconclusive selections keep the full platform checks, which
+already include integration tests. Draft pull requests skip the test jobs and
+fail `test-ci` until marked ready for review.
 
 ## Linting and formatting {#linting-and-formatting}
 

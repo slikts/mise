@@ -29,8 +29,9 @@ run = "{{ get_env(name='MISE_CARGO_BUILD_COMMAND', default='cargo build') }} --a
 run_windows = "{{ get_env(name='MISE_CARGO_BUILD_COMMAND', default='cargo build') }} {{ get_env(name='MISE_CARGO_BUILD_EXTRA_ARGS', default='') }}"
 description = "Build the project"
 # What the build reads, so `mise run --on <host> test:e2e` can send it (see
-# CONTRIBUTING.md). `outputs = []` keeps freshness checks from ever skipping
-# the build: cargo decides what to rebuild.
+# CONTRIBUTING.md). test:e2e lists these too, because `--affected` does not
+# follow `depends` outside a monorepo. `outputs = []` keeps freshness checks
+# from ever skipping the build: cargo decides what to rebuild.
 sources = [
   "Cargo.toml",
   "Cargo.lock",
@@ -224,11 +225,21 @@ run = ["mise tasks run test:unit", "mise tasks run test:e2e --all"]
 
 ["test:unit"]
 description = "run unit tests"
+# Unit tests read files all over the checkout (docs, e2e heredocs, README,
+# registry, fixtures), so `mise run --affected` selects them for any change
+# except one confined to tests/, which test:integration owns. They still run
+# those integration targets. `outputs = []` keeps freshness checks from ever
+# skipping them.
+sources = ["**", "!@gitignore", "!tests/**"]
+outputs = []
 run = "cargo test --all-features --workspace"
 env = { CARGO_TERM_COLOR = "always", "RUST_TEST_THREADS" = "1" }
 
 ["test:unit-ci"]
 description = "run unit tests with CI time limits"
+# The same inputs as test:unit.
+sources = ["**", "!@gitignore", "!tests/**"]
+outputs = []
 # NEXTEST_PROFILE lets CI pick `ci-shared` on shared runners, where the strict
 # ceilings are not a usable signal. Defaults to the strict `ci` profile.
 run = '''
