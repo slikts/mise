@@ -113,11 +113,10 @@ pub(crate) async fn run(
         let mut command = setup_command(setup);
         // A mise run started by setup must not write this run's report.
         command.env_remove(REPORT_FILE_ENV);
+        command.env_remove(REPORT_DIR_ENV);
         if let Some(dir) = &report_dir {
-            command.env(REPORT_DIR_ENV, dir);
             command.env(REPORT_DIR_INHERITED_ENV, dir);
         } else {
-            command.env_remove(REPORT_DIR_ENV);
             command.env_remove(REPORT_DIR_INHERITED_ENV);
         }
         let status = wait(command, &dir, &ceilings, &toplevel, &sha)
@@ -136,10 +135,11 @@ pub(crate) async fn run(
     // The child is the run that has tasks to report, so it publishes the one report there is in
     // the directory. Its report file tells this process whether it did.
     if let Some(dir) = &report_dir {
-        child.env(REPORT_DIR_ENV, dir);
         if report_dir_inherited {
+            child.env_remove(REPORT_DIR_ENV);
             child.env(REPORT_DIR_INHERITED_ENV, dir);
         } else {
+            child.env(REPORT_DIR_ENV, dir);
             child.env_remove(REPORT_DIR_INHERITED_ENV);
         }
     } else {

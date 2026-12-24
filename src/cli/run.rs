@@ -1522,25 +1522,25 @@ impl Run {
             );
         }
         // Not an error: a task gets the directory from the run that started it, and may do a
-        // dry run.
-        let report_dir = given(&self.report_dir).filter(|_| !self.dry_run);
+        // dry run. Anything in `self.report_dir` came from `--report-dir` or
+        // `MISE_TASK_REPORT_DIR` (both explicit; an empty value switches reporting off instead
+        // of inheriting). Only when neither was given does a run inherit the enclosing task's
+        // directory from `__MISE_TASK_REPORT_DIR_INHERITED`.
+        let (report_dir, dir_inherited) = if self.dry_run || self.only_prints_help() {
+            (None, false)
+        } else if let Some(path) = &self.report_dir {
+            let dir = (!path.as_os_str().is_empty()).then(|| path.clone());
+            (dir, false)
+        } else {
+            let inherited = std::env::var_os(crate::task::run_report::REPORT_DIR_INHERITED_ENV)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
+            let dir_inherited = inherited.is_some();
+            (inherited, dir_inherited)
+        };
         if report_path.is_none() && report_dir.is_none() {
             return self.run_tasks(None).await;
         }
-        // A task that starts this run marks the directory it passes on in its environment.
-        // Passing `--report-dir` on the command line is always explicit, even when it names the
-        // same path the task inherited.
-        let dir_inherited = !crate::cli::has_report_dir_flag(&env::ARGS.read().unwrap())
-            && report_dir
-                .as_ref()
-                .zip(std::env::var_os(
-                    crate::task::run_report::REPORT_DIR_INHERITED_ENV,
-                ))
-                .is_some_and(|(dir, inherited)| {
-                    dir.as_os_str() == inherited
-                        && std::env::var_os(crate::task::run_report::REPORT_DIR_ENV).as_deref()
-                            == Some(inherited.as_os_str())
-                });
         // Resolved now, against the directory the run was started from.
         let cwd = std::env::current_dir()?;
         let report = RunReport::new()

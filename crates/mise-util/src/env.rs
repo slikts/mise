@@ -1362,10 +1362,10 @@ pub const SECRET_KEYS_MARKER: &str = "__MISE_SECRET_KEYS";
 
 /// The env var that sets `mise run --report-file`.
 pub const TASK_REPORT_FILE_ENV: &str = "MISE_TASK_REPORT_FILE";
-/// The env var that sets `mise run --report-dir`.
+/// The env var that sets `mise run --report-dir` explicitly.
 pub const TASK_REPORT_DIR_ENV: &str = "MISE_TASK_REPORT_DIR";
-/// Set alongside [`TASK_REPORT_DIR_ENV`] to the same path when a task passes its report directory
-/// on, so the nested run knows it inherited the directory rather than being asked for it.
+/// Internal variable set by mise when a task passes its report directory on to nested runs;
+/// [`TASK_REPORT_DIR_ENV`] is reserved for explicit overrides.
 pub const TASK_REPORT_DIR_INHERITED_ENV: &str = "__MISE_TASK_REPORT_DIR_INHERITED";
 /// `<run_id>:<id>` of the task that started this `mise run`.
 pub const TASK_REPORT_PARENT_ENV: &str = "MISE_TASK_REPORT_PARENT";
@@ -1377,31 +1377,6 @@ pub const TASK_REPORT_ENV_VARS: &[&str] = &[
     TASK_REPORT_DIR_INHERITED_ENV,
     TASK_REPORT_PARENT_ENV,
 ];
-
-/// Keeps [`TASK_REPORT_DIR_INHERITED_ENV`] paired with [`TASK_REPORT_DIR_ENV`] in a filtered
-/// environment: when `filtered` kept the directory and `inherited_marker` matches it, keep the
-/// marker; otherwise remove any stray marker.
-pub fn sync_report_dir_inherited_marker(
-    inherited_marker: Option<&str>,
-    filtered: &mut std::collections::BTreeMap<String, String>,
-) {
-    let kept_dir = filtered
-        .iter()
-        .find(|(k, _)| env_key_eq(k, TASK_REPORT_DIR_ENV))
-        .map(|(_, v)| v.as_str());
-    match (kept_dir, inherited_marker) {
-        (Some(dir), Some(marker)) if dir == marker => {
-            filtered.retain(|k, _| !env_key_eq(k, TASK_REPORT_DIR_INHERITED_ENV));
-            filtered.insert(
-                TASK_REPORT_DIR_INHERITED_ENV.to_string(),
-                marker.to_string(),
-            );
-        }
-        _ => {
-            filtered.retain(|k, _| !env_key_eq(k, TASK_REPORT_DIR_INHERITED_ENV));
-        }
-    }
-}
 
 /// Whether two environment variable names are the same variable: exact on
 /// Unix, case-insensitive on Windows.

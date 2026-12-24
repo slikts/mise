@@ -908,22 +908,11 @@ fn escape_task_args(cmd: &usage_rs::Command<'_>, args: &[String]) -> Vec<String>
 /// In each `:::` segment, only options before the task name are mise's; the rest belongs to
 /// the task.
 pub(crate) fn run_at_child_args(args: &[String]) -> Vec<String> {
-    scan_run_args(args).0
-}
-
-/// Whether `args` (a full `argv`) passed `--report-dir` as a `mise run` option rather than as an
-/// argument after a task name.
-pub(crate) fn has_report_dir_flag(args: &[String]) -> bool {
-    scan_run_args(args).1
-}
-
-fn scan_run_args(args: &[String]) -> (Vec<String>, bool) {
     let cmd = Cli::command();
     let args = preprocess_args_for_naked_run(cmd, args);
     let (flags_with_values, _) = get_all_run_flags(cmd);
     let takes_value = |flag: &str| flags_with_values.iter().any(|f| f == flag);
     let mut result = Vec::with_capacity(args.len());
-    let mut saw_report_dir = false;
     // The command path is `run` (`r`), or `tasks run` (`t`/`task`, then `run`/`r`).
     let mut in_tasks = false;
     let mut seen_run = false;
@@ -962,9 +951,6 @@ fn scan_run_args(args: &[String]) -> (Vec<String>, bool) {
                 Some((name, _)) => (name, true),
                 None => (arg.as_str(), false),
             };
-            if name == "--report-dir" {
-                saw_report_dir = true;
-            }
             let consumed = matches!(
                 name,
                 "--at" | "--at-setup" | "--cd" | "--report-file" | "--report-dir"
@@ -1013,7 +999,7 @@ fn scan_run_args(args: &[String]) -> (Vec<String>, bool) {
             }
         }
     }
-    (result, saw_report_dir)
+    result
 }
 
 /// Unescape task args that were escaped by escape_task_args
@@ -1563,7 +1549,6 @@ impl Cli {
                             .filter(|path| !path.is_empty())
                             .map(PathBuf::from),
                         report_dir: std::env::var_os(crate::task::run_report::REPORT_DIR_ENV)
-                            .filter(|path| !path.is_empty())
                             .map(PathBuf::from),
                         run_report: None,
                         timeout: None,
@@ -2788,34 +2773,6 @@ mod tests {
             run_at_child_args(&args("mise -q mytask")),
             args("-q run mytask")
         );
-    }
-
-    #[test]
-    fn test_has_report_dir_flag_distinguishes_mise_flag_from_task_args() {
-        let args = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
-        assert!(has_report_dir_flag(&args(
-            "mise run --report-dir reports hi"
-        )));
-        assert!(has_report_dir_flag(&args(
-            "mise run --report-dir=reports hi"
-        )));
-        assert!(has_report_dir_flag(&args(
-            "mise tasks run --report-dir reports hi"
-        )));
-        assert!(has_report_dir_flag(&args(
-            "mise t r --at HEAD --report-dir=reports hi"
-        )));
-        assert!(has_report_dir_flag(&args(
-            "mise run a ::: --report-dir reports b"
-        )));
-        assert!(!has_report_dir_flag(&args("mise run hi")));
-        assert!(!has_report_dir_flag(&args(
-            "mise run hi --report-dir reports"
-        )));
-        assert!(!has_report_dir_flag(&args(
-            "mise run -- hi --report-dir reports"
-        )));
-        assert!(!has_report_dir_flag(&args("mise mytask")));
     }
 
     #[test]

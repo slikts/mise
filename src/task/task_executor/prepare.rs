@@ -248,23 +248,9 @@ impl TaskExecutor {
             env.remove(crate::shims::TASK_TOOL_ARGS_ENV);
             env_remove.insert(crate::shims::TASK_TOOL_ARGS_ENV.to_string());
         }
-        // The report this run writes is not the report of a `mise run` the task starts, which
-        // would otherwise overwrite it. A value the config or the task's env sets is passed
-        // on, even one equal to the inherited value.
-        let report_env = REPORT_FILE_ENV;
-        if std::env::var_os(report_env).is_some()
-            && !env_keys
-                .mise
-                .iter()
-                .any(|key| mise_util::env::env_key_eq(key, report_env))
-        {
-            env.retain(|key, _| !mise_util::env::env_key_eq(key, report_env));
-            env_remove.insert(report_env.to_string());
-        }
-        // A `mise run` the task starts writes a report of its own in the same directory, which
-        // it may not see as this run does, so it gets an absolute path. A value or unset
-        // (`MISE_TASK_REPORT_DIR = false`) the config or task declares wins, without the
-        // inherited mark.
+        // Capture before stripping this run's own `MISE_TASK_REPORT_DIR` below, so an explicit
+        // config/task declaration (`MISE_TASK_REPORT_DIR = "..."` or `= false`) is distinguished
+        // from removing the caller's environment variable.
         let report_dir_from_config = env_keys
             .mise
             .iter()
@@ -272,40 +258,43 @@ impl TaskExecutor {
             || env_remove
                 .iter()
                 .any(|key| mise_util::env::env_key_eq(key, REPORT_DIR_ENV));
+        // The report file and explicit directory of this run are not passed on as explicit
+        // choices to a `mise run` the task starts. A value the config or the task's env sets
+        // is passed on, even one equal to the inherited value.
+        for report_env in [REPORT_FILE_ENV, REPORT_DIR_ENV] {
+            if (std::env::var_os(report_env).is_some()
+                || env
+                    .keys()
+                    .any(|key| mise_util::env::env_key_eq(key, report_env)))
+                && !env_keys
+                    .mise
+                    .iter()
+                    .any(|key| mise_util::env::env_key_eq(key, report_env))
+            {
+                env.retain(|key, _| !mise_util::env::env_key_eq(key, report_env));
+                env_remove.insert(report_env.to_string());
+            }
+        }
+        // A `mise run` the task starts writes a report of its own in the same directory, which
+        // it may not see as this run does, so it gets an absolute path in an internal variable
+        // (leaving `MISE_TASK_REPORT_DIR` for explicit overrides). A value or unset
+        // (`MISE_TASK_REPORT_DIR = false`) the config or task declares wins.
         if let Some(dir) = self.run_report.as_ref().and_then(|report| report.dir())
             && !report_dir_from_config
         {
-            let dir = task_env_path(dir);
-            Self::insert_env_excluded_from_nested_mise_diff(
-                &mut env,
-                &mut nested_mise_diff_exclude_keys,
-                REPORT_DIR_ENV,
-                dir.clone(),
-            );
             Self::insert_env_excluded_from_nested_mise_diff(
                 &mut env,
                 &mut nested_mise_diff_exclude_keys,
                 REPORT_DIR_INHERITED_ENV,
-                dir,
+                task_env_path(dir),
             );
-        } else {
-            if !report_dir_from_config
-                && (std::env::var_os(REPORT_DIR_ENV).is_some()
-                    || env
-                        .keys()
-                        .any(|key| mise_util::env::env_key_eq(key, REPORT_DIR_ENV)))
-            {
-                env.retain(|key, _| !mise_util::env::env_key_eq(key, REPORT_DIR_ENV));
-                env_remove.insert(REPORT_DIR_ENV.to_string());
-            }
-            if std::env::var_os(REPORT_DIR_INHERITED_ENV).is_some()
-                || env
-                    .keys()
-                    .any(|key| mise_util::env::env_key_eq(key, REPORT_DIR_INHERITED_ENV))
-            {
-                env.retain(|key, _| !mise_util::env::env_key_eq(key, REPORT_DIR_INHERITED_ENV));
-                env_remove.insert(REPORT_DIR_INHERITED_ENV.to_string());
-            }
+        } else if std::env::var_os(REPORT_DIR_INHERITED_ENV).is_some()
+            || env
+                .keys()
+                .any(|key| mise_util::env::env_key_eq(key, REPORT_DIR_INHERITED_ENV))
+        {
+            env.retain(|key, _| !mise_util::env::env_key_eq(key, REPORT_DIR_INHERITED_ENV));
+            env_remove.insert(REPORT_DIR_INHERITED_ENV.to_string());
         }
         // That report names this task as its parent. Without an ID to name, the parent of this
         // run must not pass for the parent of that one.

@@ -24,11 +24,10 @@ use crate::Result;
 use crate::file::display_path;
 use crate::task::{Deps, Task, TaskEdgeKind, TaskKey, task_key};
 
-/// The env var that sets `mise run --report-dir`. The tasks a run starts get it, as each
-/// nested `mise run` writes a file of its own there.
+/// The env var that sets `mise run --report-dir` explicitly.
 pub use mise_util::env::TASK_REPORT_DIR_ENV as REPORT_DIR_ENV;
-/// Set alongside [`REPORT_DIR_ENV`] to the same path when a task passes its report directory
-/// on, so the nested run knows it inherited the directory rather than being asked for it.
+/// Internal variable set by mise when a task passes its report directory on to nested runs;
+/// [`REPORT_DIR_ENV`] is reserved for explicit overrides.
 pub use mise_util::env::TASK_REPORT_DIR_INHERITED_ENV as REPORT_DIR_INHERITED_ENV;
 /// The env var that sets `mise run --report-file`. mise removes it from the environment of
 /// the tasks it runs, so a nested `mise run` does not overwrite the outer run's report.
