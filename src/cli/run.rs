@@ -1527,10 +1527,17 @@ impl Run {
         if report_path.is_none() && report_dir.is_none() {
             return self.run_tasks(None).await;
         }
-        // A task that starts this run passes the directory on in its environment.
-        let dir_inherited = std::env::var_os("MISE_TASK_NAME").is_some()
-            && report_dir.as_ref().map(|dir| dir.as_os_str())
-                == std::env::var_os(crate::task::run_report::REPORT_DIR_ENV).as_deref();
+        // A task that starts this run marks the directory it passes on in its environment.
+        let dir_inherited = report_dir
+            .as_ref()
+            .zip(std::env::var_os(
+                crate::task::run_report::REPORT_DIR_INHERITED_ENV,
+            ))
+            .is_some_and(|(dir, inherited)| {
+                dir.as_os_str() == inherited
+                    && std::env::var_os(crate::task::run_report::REPORT_DIR_ENV).as_deref()
+                        == Some(inherited.as_os_str())
+            });
         // Resolved now, against the directory the run was started from.
         let cwd = std::env::current_dir()?;
         let report = RunReport::new()

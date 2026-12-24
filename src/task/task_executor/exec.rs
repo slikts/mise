@@ -4,7 +4,9 @@ use crate::duration;
 use crate::file::display_path;
 use crate::sandbox::SandboxConfig;
 use crate::task::TaskArtifactCache;
-use crate::task::run_report::{REPORT_FILE_ENV, REPORT_PARENT_ENV};
+use crate::task::run_report::{
+    REPORT_DIR_ENV, REPORT_DIR_INHERITED_ENV, REPORT_FILE_ENV, REPORT_PARENT_ENV,
+};
 use crate::task::task_cache::CommandInput;
 use crate::task::task_cache_sandbox::{self, SandboxUse};
 use crate::task::task_lock;
@@ -62,13 +64,25 @@ pub(super) fn strip_inherited_report_env(
     env: &BTreeMap<String, String>,
     filtered: &mut BTreeMap<String, String>,
 ) {
-    for report_env in [REPORT_FILE_ENV, REPORT_PARENT_ENV] {
+    for report_env in [
+        REPORT_FILE_ENV,
+        REPORT_DIR_ENV,
+        REPORT_DIR_INHERITED_ENV,
+        REPORT_PARENT_ENV,
+    ] {
         if !env
             .keys()
             .any(|key| mise_util::env::env_key_eq(key, report_env))
         {
             filtered.retain(|key, _| !mise_util::env::env_key_eq(key, report_env));
         }
+    }
+    if filtered
+        .keys()
+        .any(|key| mise_util::env::env_key_eq(key, REPORT_DIR_ENV))
+        && let Some(inherited) = env.get(REPORT_DIR_INHERITED_ENV)
+    {
+        filtered.insert(REPORT_DIR_INHERITED_ENV.to_string(), inherited.clone());
     }
 }
 

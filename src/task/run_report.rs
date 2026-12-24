@@ -30,6 +30,9 @@ pub const REPORT_FILE_ENV: &str = "MISE_TASK_REPORT_FILE";
 /// The env var that sets `mise run --report-dir`. The tasks a run starts get it, as each
 /// nested `mise run` writes a file of its own there.
 pub const REPORT_DIR_ENV: &str = "MISE_TASK_REPORT_DIR";
+/// Set alongside [`REPORT_DIR_ENV`] to the same path when a task passes its report directory
+/// on, so the nested run knows it inherited the directory rather than being asked for it.
+pub const REPORT_DIR_INHERITED_ENV: &str = "__MISE_TASK_REPORT_DIR_INHERITED";
 /// `<run_id>:<id>` of the task that started this `mise run`. Set for the tasks of a run whose
 /// report has graph detail, and removed for those of any other, which have no ID to name.
 pub(crate) const REPORT_PARENT_ENV: &str = "MISE_TASK_REPORT_PARENT";
@@ -535,6 +538,11 @@ impl RunReportWriter {
     /// `--report-dir`, which a `mise` child publishes its report in by itself.
     pub fn report_dir(&self) -> Option<&Path> {
         self.report.dir()
+    }
+
+    /// Whether [`Self::report_dir`] was inherited from an enclosing task run.
+    pub fn report_dir_inherited(&self) -> bool {
+        self.report.dir_inherited
     }
 
     /// Gives the child a private staging path. The writer keeps it through

@@ -21,7 +21,9 @@ use crate::config::config_file::{self, REQUIRE_EXPLICIT_TRUST_ENV};
 use crate::env;
 use crate::file::display_path;
 use crate::git::{Git, sanitize_git_command};
-use crate::task::run_report::{REPORT_DIR_ENV, REPORT_FILE_ENV, RunReportWriter};
+use crate::task::run_report::{
+    REPORT_DIR_ENV, REPORT_DIR_INHERITED_ENV, REPORT_FILE_ENV, RunReportWriter,
+};
 use crate::ui::ctrlc;
 
 /// Set for the `--at-setup` command and the tasks: the repository the worktree was made from.
@@ -98,6 +100,9 @@ pub(crate) async fn run(
         .as_ref()
         .and_then(|writer| writer.report_dir())
         .map(Path::to_path_buf);
+    let report_dir_inherited = report_writer
+        .as_ref()
+        .is_some_and(|writer| writer.report_dir_inherited());
 
     if ctrlc::is_cancelled() {
         return Err(crate::request_exit(INTERRUPTED));
@@ -110,6 +115,10 @@ pub(crate) async fn run(
         command.env_remove(REPORT_FILE_ENV);
         if let Some(dir) = &report_dir {
             command.env(REPORT_DIR_ENV, dir);
+            command.env(REPORT_DIR_INHERITED_ENV, dir);
+        } else {
+            command.env_remove(REPORT_DIR_ENV);
+            command.env_remove(REPORT_DIR_INHERITED_ENV);
         }
         let status = wait(command, &dir, &ceilings, &toplevel, &sha)
             .await
@@ -128,6 +137,14 @@ pub(crate) async fn run(
     // the directory. Its report file tells this process whether it did.
     if let Some(dir) = &report_dir {
         child.env(REPORT_DIR_ENV, dir);
+        if report_dir_inherited {
+            child.env(REPORT_DIR_INHERITED_ENV, dir);
+        } else {
+            child.env_remove(REPORT_DIR_INHERITED_ENV);
+        }
+    } else {
+        child.env_remove(REPORT_DIR_ENV);
+        child.env_remove(REPORT_DIR_INHERITED_ENV);
     }
     if let Some(writer) = report_writer {
         // The staging directory belongs to the report writer, not the worktree:
