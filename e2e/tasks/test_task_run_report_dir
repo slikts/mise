@@ -9,6 +9,12 @@ experimental = true
 [tasks.leaf]
 run = "true"
 
+[tasks.a]
+run = "true"
+
+[tasks."--report-dir"]
+run = "true"
+
 [tasks.bad]
 run = "exit 3"
 
@@ -16,35 +22,19 @@ run = "exit 3"
 [tasks.blocks]
 run = "touch blocked && mise run leaf && rm blocked"
 
-# Passes the inherited report directory explicitly on the command line.
-[tasks.explicit-same]
-run = 'touch blocked-same && mise run --report-dir "$MISE_TASK_REPORT_DIR" leaf && rm blocked-same'
-
-# Runs a nested mise through `mise x --deny-env --allow-env 'MISE_*'` while the dir is blocked.
-[tasks.blocks-exec]
-run = "touch blocked-exec && mise x --deny-env --allow-env 'MISE_*' -- mise run leaf && rm blocked-exec"
-
-# When MISE_TASK_REPORT_DIR is filtered out, a stray inherited marker must not survive.
-[tasks.explicit-after-strip]
-run = 'touch blocked-strip && MISE_TASK_REPORT_DIR="$PWD/blocked-strip" mise run leaf && rm blocked-strip'
+# Runs an arbitrary command inside a task to exercise nested report-dir cases.
+[tasks.nested]
+run = 'eval "$CMD"'
 
 # Unsets MISE_TASK_REPORT_DIR in task env so nested runs write no report.
 [tasks.unset-env]
 env = { MISE_TASK_REPORT_DIR = false }
 run = "mise run leaf"
 
-# Explicitly asks for a report directory via env var inside a task.
-[tasks.explicit-env]
-run = "MISE_TASK_REPORT_DIR=taken mise run leaf"
-
 # Task env sets MISE_TASK_REPORT_DIR explicitly.
 [tasks.config-env]
 env = { MISE_TASK_REPORT_DIR = "taken" }
 run = "mise run leaf"
-
-# Switches off an inherited report directory for a nested run and its children.
-[tasks.disabled]
-run = 'mise run --report-dir "" outer'
 
 # Starts a mise run in another directory, where a relative path means something else.
 [tasks.outer]
@@ -108,34 +98,60 @@ assert_fail "mise run --report-dir taken leaf" "failed to write"
 
 # An explicit report directory inside a task still fails when it cannot be written,
 # whether passed on the command or set in task env, and with or without an outer directory.
-assert_fail "mise run explicit-env" "failed to write"
-assert_fail "mise run --report-dir reports-explicit explicit-env" "failed to write"
+assert_fail "CMD='MISE_TASK_REPORT_DIR=taken mise run leaf' mise run nested" "failed to write"
+assert_fail "CMD='MISE_TASK_REPORT_DIR=taken mise run leaf' mise run --report-dir reports-explicit nested" "failed to write"
 assert_fail "mise run config-env" "failed to write"
 assert_fail "mise run --report-dir reports-config config-env" "failed to write"
 
-# `--report-dir ""` switches off an inherited directory for the nested run and its children.
-mise run --report-dir disabled-dir disabled
+# `--report-dir ""` and `MISE_TASK_REPORT_DIR=""` switch off an inherited directory.
+CMD='mise run --report-dir "" outer' mise run --report-dir disabled-dir nested
 assert "count disabled-dir" "1"
+CMD='MISE_TASK_REPORT_DIR="" mise run leaf && MISE_TASK_REPORT_DIR="" mise leaf' mise run --report-dir disabled-env-dir nested
+assert "count disabled-env-dir" "1"
 mkdir disabled-sandbox
 MISE_TASK_REPORT_DIR="$PWD/disabled-sandbox" mise run --report-dir "" --deny-env --allow-env 'MISE_*' outer
 assert "count disabled-sandbox" "0"
-# A sandbox that allows MISE_* keeps the inherited mark alongside MISE_TASK_REPORT_DIR.
+# `--deny-env --allow-env 'MISE_*'` drops the internal inherited dir cleanly; allowing `__MISE_*`
+# keeps it as inherited so an unwritable dir still warns and exits 0.
 rm -rf blocked
-assert_contains "mise run --report-dir blocked --deny-env --allow-env 'MISE_*' blocks 2>&1" "failed to write"
+mise run --report-dir blocked --deny-env --allow-env 'MISE_*' blocks
+assert "count blocked" "1"
+rm -rf blocked
+assert_contains "mise run --report-dir blocked --deny-env --allow-env '__MISE_*' blocks 2>&1" "failed to write"
 assert "count blocked" "1"
 
-# Passing `--report-dir` on the command line is explicit even when it names the inherited directory.
-assert_fail "mise run --report-dir blocked-same explicit-same" "failed to write"
-rm -f blocked-same
+# Explicit `--report-dir` / `MISE_TASK_REPORT_DIR` fails even when naming the inherited path,
+# after a lone `-` flag value, through `mise x` (`[env]` override or `env -u`), or under `__MISE_*`.
+mkdir -p exec-unset exec-same
+printf '[env]\nMISE_TASK_REPORT_DIR = false\n' >exec-unset/mise.toml
+printf '[env]\nMISE_TASK_REPORT_DIR = "%s/blocked-case"\n' "$PWD" >exec-same/mise.toml
+for cmd in \
+  'mise run --report-dir "$PWD/blocked-case" leaf' \
+  'mise run --tag - --report-dir "$PWD/blocked-case" leaf' \
+  'mise run --allow-env - --report-dir "$PWD/blocked-case" leaf' \
+  'mise -C exec-unset x -- sh -c '\''MISE_TASK_REPORT_DIR="$1" mise run leaf'\'' _ "$PWD/blocked-case"' \
+  'mise -C exec-same x -- mise run leaf' \
+  'env -u MISE_TASK_REPORT_DIR mise x -- sh -c '\''MISE_TASK_REPORT_DIR="$1" mise run leaf'\'' _ "$PWD/blocked-case"'; do
+  export CMD="touch blocked-case && $cmd && rm blocked-case"
+  assert_fail "mise run --report-dir blocked-case nested" "failed to write"
+  rm -f blocked-case
+done
+export CMD='touch blocked-case && MISE_TASK_REPORT_DIR="$PWD/blocked-case" mise run leaf && rm blocked-case'
+assert_fail "mise run --report-dir blocked-case --deny-env --allow-env '__MISE_*' --allow-env CMD nested" "failed to write"
+rm -f blocked-case
+unset CMD
 
-# `mise x --deny-env --allow-env 'MISE_*'` keeps the inherited mark with MISE_TASK_REPORT_DIR.
-assert_contains "mise run --report-dir blocked-exec blocks-exec 2>&1" "failed to write"
+# A task named `--report-dir` after `:::` is a task name, not the flag, so inherited dir still warns.
+assert_contains "CMD='touch blocked-colon && mise run a ::: --report-dir && rm blocked-colon' mise run --report-dir blocked-colon nested 2>&1" "failed to write"
+assert "count blocked-colon" "1"
+
+# `mise x` with `--deny-env --allow-env 'MISE_*'` or `[env] MISE_TASK_REPORT_DIR = false` drops inheritance.
+CMD="touch blocked-exec && mise x --deny-env --allow-env 'MISE_*' -- mise run leaf && rm blocked-exec" mise run --report-dir blocked-exec nested
 assert "count blocked-exec" "1"
-
-# Filtering out MISE_TASK_REPORT_DIR also removes the inherited mark, so a later explicit
-# MISE_TASK_REPORT_DIR to the same path still fails when unwritable.
-assert_fail "mise run --report-dir blocked-strip --deny-env --allow-env '__MISE_*' explicit-after-strip" "failed to write"
-rm -f blocked-strip
+CMD="mise -C exec-unset x --deny-env --allow-env 'MISE_*' -- mise run leaf" mise run --report-dir exec-unset-sandbox-dir nested
+assert "count exec-unset-sandbox-dir" "1"
+CMD="mise -C exec-unset x -- mise run leaf" mise run --report-dir exec-unset-plain-dir nested
+assert "count exec-unset-plain-dir" "1"
 
 # `env = { MISE_TASK_REPORT_DIR = false }` switches off the report directory for nested runs.
 mise run --report-dir unset-dir unset-env

@@ -286,7 +286,7 @@ run = "touch ../reports/at-blocked && mise run --at HEAD~1 hi && rm ../reports/a
 run = 'mise run --at HEAD~1 --report-dir "" --at-setup "mise run hi >/dev/null" hi'
 
 [tasks.at-explicit-same]
-run = 'touch ../reports/at-same && mise run --at HEAD~1 --report-dir "$MISE_TASK_REPORT_DIR" hi && rm ../reports/at-same'
+run = 'touch ../reports/at-same && mise run --at HEAD~1 --report-dir ../reports/at-same hi && rm ../reports/at-same'
 TOML
 touch ../reports/taken
 assert_fail "mise run at-explicit-dir" "failed to write"
