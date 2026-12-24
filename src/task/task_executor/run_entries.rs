@@ -35,6 +35,8 @@ struct TaskInjectionContext<'a> {
     allow_during_interruption: bool,
     /// The injected tasks run under the parent's permit and terminal.
     covered: Cover,
+    /// The entry of the parent in the run report.
+    parent_report_id: Option<usize>,
 }
 
 /// The task that runs `script`, the `n`th script of `parent`'s `parallel` run entries.
@@ -178,6 +180,7 @@ impl TaskExecutor {
             holds_locks,
             template_extras,
             cli_grant,
+            report_id,
         } = ctx;
         let task = exec.task;
         // A task that holds locks, or runs under a parent that does, keeps its permit and
@@ -288,6 +291,7 @@ impl TaskExecutor {
                                 completion_state: &completion_state,
                                 allow_during_interruption: exec.allow_during_interruption,
                                 covered: covers_children,
+                                parent_report_id: report_id,
                             },
                         )
                         .await?;
@@ -382,6 +386,7 @@ impl TaskExecutor {
                                 completion_state: &completion_state,
                                 allow_during_interruption: exec.allow_during_interruption,
                                 covered: covers_children,
+                                parent_report_id: report_id,
                             },
                         )
                         .await?;
@@ -424,6 +429,7 @@ impl TaskExecutor {
                                 completion_state: &completion_state,
                                 allow_during_interruption: exec.allow_during_interruption,
                                 covered: covers_children,
+                                parent_report_id: report_id,
                             },
                         )
                         .await?;
@@ -466,9 +472,10 @@ impl TaskExecutor {
             completion_state,
             allow_during_interruption,
             covered,
+            parent_report_id,
         } = ctx;
         let to_run = apply_run_entry_env(tasks, override_env)?;
-        let sub_deps = Deps::new_pruned(config, to_run, completion_state).await?;
+        let mut sub_deps = Deps::new_pruned(config, to_run, completion_state).await?;
         // Scheduling an injected task installs its tools before `run_task_sched` looks at it,
         // so a run that must not execute untrusted tasks refuses the whole sub-graph here,
         // before any of it is scheduled.
@@ -486,9 +493,7 @@ impl TaskExecutor {
         // Listed now, like the run's own graph, so a task the run then never starts is
         // reported as not run instead of missing.
         if let Some(report) = &self.run_report {
-            for task in sub_deps.all_in_creation_order() {
-                report.schedule(task);
-            }
+            report.schedule_graph(&mut sub_deps, parent_report_id);
         }
         // Give these tasks their keep-order slots now, while the order they were
         // written in is still known and before any of them can produce a line.

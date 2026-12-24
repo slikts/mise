@@ -5037,6 +5037,23 @@ env = "MISE_TASK_REMOTE_NO_CACHE"
 optional = true
 type = "Bool"
 
+[task.report_detail]
+default = "basic"
+description = "How much `mise run` reports say about each task."
+docs = """
+Applies to the reports `mise run --report-file` and `--report-dir` write.
+`graph` adds the run's ID, an ID for each scheduled task, the caller and
+dependency edges between them, and each task's tags, config file, directory and
+cache key. See
+[Graph detail](/tasks/running-tasks.html#graph-detail).
+"""
+enum = [
+  { value = "basic", description = "each task's status, exit code and timings" },
+  { value = "graph", description = "also which task started or needed which, and where each came from" },
+]
+env = "MISE_TASK_REPORT_DETAIL"
+type = "String"
+
 [task.run_auto_install]
 default = true
 description = "Install missing tools automatically before tasks run."

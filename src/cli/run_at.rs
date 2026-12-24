@@ -21,7 +21,9 @@ use crate::config::config_file::{self, REQUIRE_EXPLICIT_TRUST_ENV};
 use crate::env;
 use crate::file::display_path;
 use crate::git::{Git, sanitize_git_command};
-use crate::task::run_report::{REPORT_FILE_ENV, RunReportWriter};
+use crate::task::run_report::{
+    REPORT_DIR_ENV, REPORT_DIR_INHERITED_ENV, REPORT_FILE_ENV, RunReportWriter,
+};
 use crate::ui::ctrlc;
 
 /// Set for the `--at-setup` command and the tasks: the repository the worktree was made from.
@@ -93,6 +95,14 @@ pub(crate) async fn run(
     // Again, for a config that a submodule brought to the tasks' directory or one above it.
     check_trust(&worktree.path, &subdir, rev)?;
     let ceilings = ceiling_paths(&worktree.holder)?;
+    // Absolute, as neither the setup command nor the child starts where this run did.
+    let report_dir = report_writer
+        .as_ref()
+        .and_then(|writer| writer.report_dir())
+        .map(Path::to_path_buf);
+    let report_dir_inherited = report_writer
+        .as_ref()
+        .is_some_and(|writer| writer.report_dir_inherited());
 
     if ctrlc::is_cancelled() {
         return Err(crate::request_exit(INTERRUPTED));
@@ -103,6 +113,12 @@ pub(crate) async fn run(
         let mut command = setup_command(setup);
         // A mise run started by setup must not write this run's report.
         command.env_remove(REPORT_FILE_ENV);
+        command.env_remove(REPORT_DIR_ENV);
+        if let Some(dir) = &report_dir {
+            command.env(REPORT_DIR_INHERITED_ENV, dir);
+        } else {
+            command.env_remove(REPORT_DIR_INHERITED_ENV);
+        }
         let status = wait(command, &dir, &ceilings, &toplevel, &sha)
             .await
             .wrap_err("mise run --at: failed to start the --at-setup command")?;
@@ -116,6 +132,20 @@ pub(crate) async fn run(
     }
     let mut child = tokio::process::Command::new(&*env::MISE_BIN);
     child.args(&child_args).env(REQUIRE_EXPLICIT_TRUST_ENV, "1");
+    // The child is the run that has tasks to report, so it publishes the one report there is in
+    // the directory. Its report file tells this process whether it did.
+    if let Some(dir) = &report_dir {
+        if report_dir_inherited {
+            child.env_remove(REPORT_DIR_ENV);
+            child.env(REPORT_DIR_INHERITED_ENV, dir);
+        } else {
+            child.env(REPORT_DIR_ENV, dir);
+            child.env_remove(REPORT_DIR_INHERITED_ENV);
+        }
+    } else {
+        child.env_remove(REPORT_DIR_ENV);
+        child.env_remove(REPORT_DIR_INHERITED_ENV);
+    }
     if let Some(writer) = report_writer {
         // The staging directory belongs to the report writer, not the worktree:
         // a second Ctrl-C drops this future and removes the worktree before the

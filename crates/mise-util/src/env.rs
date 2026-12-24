@@ -1360,6 +1360,24 @@ fn get_pristine_env(mise_diff: &EnvDiff, orig_env: EnvMap) -> EnvMap {
 /// granted secrets: a comma-separated list of variable names, never values.
 pub const SECRET_KEYS_MARKER: &str = "__MISE_SECRET_KEYS";
 
+/// The env var that sets `mise run --report-file`.
+pub const TASK_REPORT_FILE_ENV: &str = "MISE_TASK_REPORT_FILE";
+/// The env var that sets `mise run --report-dir` explicitly.
+pub const TASK_REPORT_DIR_ENV: &str = "MISE_TASK_REPORT_DIR";
+/// Internal variable set by mise when a task passes its report directory on to nested runs;
+/// [`TASK_REPORT_DIR_ENV`] is reserved for explicit overrides.
+pub const TASK_REPORT_DIR_INHERITED_ENV: &str = "__MISE_TASK_REPORT_DIR_INHERITED";
+/// `<run_id>:<id>` of the task that started this `mise run`.
+pub const TASK_REPORT_PARENT_ENV: &str = "MISE_TASK_REPORT_PARENT";
+
+/// Every run-report variable scoped to one `mise run` invocation and its nested runs.
+pub const TASK_REPORT_ENV_VARS: &[&str] = &[
+    TASK_REPORT_FILE_ENV,
+    TASK_REPORT_DIR_ENV,
+    TASK_REPORT_DIR_INHERITED_ENV,
+    TASK_REPORT_PARENT_ENV,
+];
+
 /// Whether two environment variable names are the same variable: exact on
 /// Unix, case-insensitive on Windows.
 #[cfg(not(windows))]

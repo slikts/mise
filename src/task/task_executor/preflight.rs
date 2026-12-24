@@ -15,7 +15,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use super::TaskExecutor;
-use super::exec::strip_inherited_report_file;
+use super::exec::strip_inherited_report_env;
 use super::shard::keep_own_shard_env;
 #[cfg(windows)]
 use super::shell::{cmd_shell_cannot_use_dir, unc_working_dir_error};
@@ -86,7 +86,7 @@ impl TaskExecutor {
             // The same strip as for cache command inputs: filter_env reads allowed names back
             // from mise's own environment, which still holds inherited secrets.
             mise_util::env::strip_inherited_secrets_for_child(&mut filtered, &mut BTreeSet::new());
-            strip_inherited_report_file(env, &mut filtered);
+            strip_inherited_report_env(env, &mut filtered);
             keep_own_shard_env(env, &mut filtered);
             filtered
         } else {

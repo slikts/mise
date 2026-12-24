@@ -14,7 +14,7 @@ use crate::task::task_run_log::TaskRunLog;
 use crate::task::task_scheduler::{Cover, SchedMsg};
 use crate::task::task_source_checker::{
     dependencies_covered_by_sources, dependency_snapshot, remove_auto_output, save_checksum,
-    sources_are_fresh, unkeyed_dependency_inputs,
+    sources_are_fresh, task_cwd, unkeyed_dependency_inputs,
 };
 use crate::task::workspace::git::WorkspaceGitRevisions;
 use crate::task::{FailedTasks, Task, TaskCacheMode, TaskCacheOutput};
@@ -124,6 +124,8 @@ struct TaskRunEntriesContext<'a> {
     template_extras: &'a TaskTemplateExtras,
     /// What the command line granted the task, which its parallel scripts also receive.
     cli_grant: Option<crate::secrets::SecretGrant>,
+    /// The entry of the task in the run report.
+    report_id: Option<usize>,
 }
 
 struct PreparedTaskContext {
@@ -293,7 +295,8 @@ pub struct TaskExecutor {
     retry: Option<u32>,
     /// Forwards task stdout/stderr to the OTEL log pipeline (when enabled).
     pub output_forwarder: Option<crate::otel::TaskOutputForwarder>,
-    /// What `mise run --report-file` writes; tasks a `run` entry injects are listed in it.
+    /// What `mise run --report-file` and `--report-dir` write; tasks a `run` entry injects are
+    /// listed in it.
     pub run_report: Option<Arc<crate::task::run_report::RunReport>>,
     /// `mise run --on`: the host every task's commands run on instead of this machine.
     pub remote: Option<Arc<crate::task::task_remote_exec::RemoteExec>>,
@@ -550,6 +553,13 @@ impl TaskExecutor {
         let prefix = task.estyled_prefix();
         let total_start = std::time::Instant::now();
         Self::check_interruption(allow_during_interruption)?;
+        let report = self.run_report.as_ref().zip(report_id);
+        if let Some((report, id)) = report
+            && report.has_graph()
+            && let Ok(dir) = Box::pin(task_cwd(task, config)).await
+        {
+            report.record_dir(id, dir);
+        }
         if task.skipped_by_setting() {
             if !self.quiet(Some(task)) {
                 self.eprint(task, &prefix, "skipping task");
@@ -640,7 +650,7 @@ impl TaskExecutor {
             mise_env_keys,
             rendered_defaults,
         } = self
-            .prepare_task_context(config, task, otel_span_cx.as_ref())
+            .prepare_task_context(config, task, otel_span_cx.as_ref(), report_id)
             .await?;
         set_shard_env(&mut env, &mut env_remove, shard_slice.as_deref());
         // A granted secret registers its redaction only once fnox returns it, below, so a
@@ -778,6 +788,9 @@ impl TaskExecutor {
                             mode: self.task_cache,
                         })
                         .await?;
+                    if let Some((report, id)) = report {
+                        report.record_cache_key(id, cache.key());
+                    }
                     if let Some(explanation) = cache.explanation() {
                         if self.task_cache_explain_json {
                             miseprintln!("{}", explanation.to_json(&task.name, cache.key())?);
@@ -1064,7 +1077,6 @@ impl TaskExecutor {
                 }
                 *permit = None;
                 confirm_guard = None;
-                let report = self.run_report.as_ref().zip(report_id);
                 if let Some((report, id)) = report {
                     report.start_lock_wait(id);
                 }
@@ -1256,24 +1268,31 @@ impl TaskExecutor {
                     if !parallel_script {
                         remove_auto_output(task, config).await?;
                     }
-                    self.exec_task_run_entries(
-                        rendered_run_scripts,
-                        TaskRunEntriesContext {
-                            config,
-                            exec: exec_ctx,
-                            task_env: &task_env,
-                            sched_tx: sched_tx.clone(),
-                            guard: &mut confirm_guard,
-                            completion_state: &completion_state,
-                            semaphore: semaphore.clone(),
-                            permit: &mut *permit,
-                            holds_locks: task_locks.as_ref().is_some_and(|held| !held.is_empty()),
-                            template_extras: &template_extras,
-                            cli_grant: self
-                                .cli_secrets
-                                .as_ref()
-                                .and_then(|cli| cli.for_task(task, injected)),
-                        },
+                    // Boxed, like `exec_on_host` above: inline it overflows a worker's stack in a
+                    // debug build once the task has also installed tools.
+                    Box::pin(
+                        self.exec_task_run_entries(
+                            rendered_run_scripts,
+                            TaskRunEntriesContext {
+                                config,
+                                exec: exec_ctx,
+                                task_env: &task_env,
+                                sched_tx: sched_tx.clone(),
+                                guard: &mut confirm_guard,
+                                completion_state: &completion_state,
+                                semaphore: semaphore.clone(),
+                                permit: &mut *permit,
+                                holds_locks: task_locks
+                                    .as_ref()
+                                    .is_some_and(|held| !held.is_empty()),
+                                template_extras: &template_extras,
+                                cli_grant: self
+                                    .cli_secrets
+                                    .as_ref()
+                                    .and_then(|cli| cli.for_task(task, injected)),
+                                report_id,
+                            },
+                        ),
                     )
                     .await?;
                     trace!(

@@ -108,6 +108,8 @@ pub struct TaskCompletionState {
     succeeded: HashSet<TaskKey>,
     did_work: HashSet<TaskKey>,
     cache_keys: HashMap<TaskKey, String>,
+    /// The run-report entry of each completed task, for a nested graph that reuses it.
+    report_ids: HashMap<TaskKey, usize>,
 }
 
 impl TaskCompletionState {
@@ -117,6 +119,7 @@ impl TaskCompletionState {
         self.succeeded.extend(other.succeeded);
         self.did_work.extend(other.did_work);
         self.cache_keys.extend(other.cache_keys);
+        self.report_ids.extend(other.report_ids);
     }
 }
 
@@ -147,6 +150,7 @@ pub struct Deps {
     creation_order: Vec<TaskKey>, // every node in the order the graph created it, see `all_in_creation_order`
     roots: Vec<TaskKey>,          // the tasks the graph was built for, in the order they were named
     declared_edges: Vec<(TaskKey, TaskKey, TaskEdgeKind)>, // see `declared_edges`
+    report_ids: HashMap<TaskKey, usize>, // see `report_id`
     tx: mpsc::UnboundedSender<Option<Task>>,
     // not clone, notify waiters via tx None
 }
@@ -516,6 +520,7 @@ impl Deps {
             creation_order,
             roots,
             declared_edges,
+            report_ids: HashMap::new(),
         })
     }
 
@@ -528,6 +533,17 @@ impl Deps {
     /// the field that names it. A `wait_for` that matched no task of the graph made none.
     pub(crate) fn declared_edges(&self) -> &[(TaskKey, TaskKey, TaskEdgeKind)] {
         &self.declared_edges
+    }
+
+    /// Binds the tasks of the graph to the run-report entries listed for them.
+    pub(crate) fn bind_report_ids(&mut self, ids: HashMap<TaskKey, usize>) {
+        self.report_ids.extend(ids);
+    }
+
+    /// The run-report entry of a task of the graph, or of one it left out as completed: the
+    /// one the caller saw finish, whatever other callers ran.
+    pub(crate) fn report_id(&self, key: &TaskKey) -> Option<usize> {
+        self.report_ids.get(key).copied()
     }
 
     /// Create a sub-graph that prunes tasks already completed by the caller.
@@ -546,6 +562,9 @@ impl Deps {
         for idx in deps.graph.node_indices() {
             let key = task_key(&deps.graph[idx]);
             if completed.completed.contains(&key) {
+                if let Some(id) = completed.report_ids.get(&key) {
+                    deps.report_ids.insert(key, *id);
+                }
                 to_remove.push(idx);
             }
         }
@@ -609,6 +628,12 @@ impl Deps {
             succeeded: self.succeeded.clone(),
             did_work: self.did_work.clone(),
             cache_keys: self.cache_keys.clone(),
+            report_ids: self
+                .report_ids
+                .iter()
+                .filter(|(key, _)| self.removed.contains(*key))
+                .map(|(key, id)| (key.clone(), *id))
+                .collect(),
         }
     }
 
@@ -985,6 +1010,7 @@ mod tests {
             creation_order: Vec::new(),
             roots: Vec::new(),
             declared_edges: Vec::new(),
+            report_ids: HashMap::new(),
             tx,
         }
     }

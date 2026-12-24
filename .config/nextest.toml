@@ -78,6 +78,13 @@ filter = 'binary(task_order_oracle)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 retries = 0
 
+# Each case starts real CLI processes. The ordering case synchronizes two
+# nested calls and must surface a wrong attribution on the first attempt.
+[[profile.default.overrides]]
+filter = 'binary(run_report_graph)'
+slow-timeout = { period = "5s", terminate-after = 3 }
+retries = 0
+
 [profile.ci]
 inherits = "default"
 # Once every few runs the macOS runner stalls a single test process for 1-3s.

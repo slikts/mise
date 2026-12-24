@@ -581,6 +581,18 @@ impl Exec {
                 );
             }
         }
+        // Unsetting `MISE_TASK_REPORT_DIR = false` in `[env]` also switches off an inherited
+        // task report directory, even when a sandbox allows `MISE_*` or `__MISE_*`.
+        if env_remove
+            .iter()
+            .any(|k| mise_util::env::env_key_eq(k, mise_util::env::TASK_REPORT_DIR_ENV))
+        {
+            env_remove.insert(mise_util::env::TASK_REPORT_DIR_INHERITED_ENV.to_string());
+            env.retain(|k, _| {
+                !mise_util::env::env_key_eq(k, mise_util::env::TASK_REPORT_DIR_ENV)
+                    && !mise_util::env::env_key_eq(k, mise_util::env::TASK_REPORT_DIR_INHERITED_ENV)
+            });
+        }
         // The grants go in after the sandbox filter: under deny-env it copies allow_env names
         // back in from mise's own environment, which would undo a key fnox asked to remove.
         // The values are also added after `__MISE_DIFF` was computed, so they are in no cache

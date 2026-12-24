@@ -903,8 +903,8 @@ fn escape_task_args(cmd: &usage_rs::Command<'_>, args: &[String]) -> Vec<String>
 
 /// The command line, without the program name, for the `mise` that `mise run --at` starts in
 /// its worktree: `args` (a full `argv`) without the options the parent has acted on. Those are
-/// `--at`, `--at-setup`, `--report-file`, and `--cd`, which would send the child back to the
-/// user's checkout. The child's report path is passed separately.
+/// `--at`, `--at-setup`, `--report-file`, `--report-dir`, and `--cd`, which would send the child
+/// back to the user's checkout. The child's report paths are passed separately.
 /// In each `:::` segment, only options before the task name are mise's; the rest belongs to
 /// the task.
 pub(crate) fn run_at_child_args(args: &[String]) -> Vec<String> {
@@ -951,7 +951,10 @@ pub(crate) fn run_at_child_args(args: &[String]) -> Vec<String> {
                 Some((name, _)) => (name, true),
                 None => (arg.as_str(), false),
             };
-            let consumed = matches!(name, "--at" | "--at-setup" | "--cd" | "--report-file");
+            let consumed = matches!(
+                name,
+                "--at" | "--at-setup" | "--cd" | "--report-file" | "--report-dir"
+            );
             if !consumed {
                 result.push(arg.clone());
             }
@@ -1541,9 +1544,11 @@ impl Cli {
                         on: None,
                         outputs_archive: None,
                         remote_worker: false,
-                        // `mise run` reads this from its flag; a bare `mise <task>` has none.
+                        // `mise run` reads these from its flags; a bare `mise <task>` has none.
                         report_file: std::env::var_os(crate::task::run_report::REPORT_FILE_ENV)
                             .filter(|path| !path.is_empty())
+                            .map(PathBuf::from),
+                        report_dir: std::env::var_os(crate::task::run_report::REPORT_DIR_ENV)
                             .map(PathBuf::from),
                         run_report: None,
                         timeout: None,
@@ -2745,7 +2750,7 @@ mod tests {
         );
         assert_eq!(
             run_at_child_args(&args(
-                "mise run --at=HEAD --report-file result.json hi --report-file arg ::: --report-file=other.json lint"
+                "mise run --at=HEAD --report-file result.json --report-dir reports hi --report-file arg ::: --report-file=other.json lint"
             )),
             args("run hi --report-file arg ::: lint")
         );

@@ -1,9 +1,17 @@
-//! The JSON report `mise run --report-file` writes when the run ends.
+//! The JSON report `mise run --report-file` and `--report-dir` write when the run ends.
 //!
 //! Every task the run schedules is listed, in the order the run created it, with how it
 //! ended. A task the run never reached stays `not_run`, so a reader can tell "skipped
 //! because up to date" from "never started because something else failed".
+//!
+//! An entry is an occurrence: its index is bound to a graph node when the graph is scheduled
+//! ([`RunReport::schedule_graph`]), and the job of that node starts that entry. Two parents
+//! can run the same task, so the task alone does not say which entry a job belongs to.
+//!
+//! With `task.report_detail = "graph"` the report also has those indexes as IDs, the edges
+//! between them and where each task came from.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -13,11 +21,20 @@ use itertools::Itertools;
 use serde::Serialize;
 
 use crate::Result;
-use crate::task::{Task, TaskKey, task_key};
+use crate::file::display_path;
+use crate::task::{Deps, Task, TaskEdgeKind, TaskKey, task_key};
 
+/// The env var that sets `mise run --report-dir` explicitly.
+pub use mise_util::env::TASK_REPORT_DIR_ENV as REPORT_DIR_ENV;
+/// Internal variable set by mise when a task passes its report directory on to nested runs;
+/// [`REPORT_DIR_ENV`] is reserved for explicit overrides.
+pub use mise_util::env::TASK_REPORT_DIR_INHERITED_ENV as REPORT_DIR_INHERITED_ENV;
 /// The env var that sets `mise run --report-file`. mise removes it from the environment of
 /// the tasks it runs, so a nested `mise run` does not overwrite the outer run's report.
-pub const REPORT_FILE_ENV: &str = "MISE_TASK_REPORT_FILE";
+pub use mise_util::env::TASK_REPORT_FILE_ENV as REPORT_FILE_ENV;
+/// `<run_id>:<id>` of the task that started this `mise run`. Set for the tasks of a run whose
+/// report has graph detail, and removed for those of any other, which have no ID to name.
+pub(crate) use mise_util::env::TASK_REPORT_PARENT_ENV as REPORT_PARENT_ENV;
 
 /// Bumped when a field changes meaning or goes away; new fields do not bump it.
 const REPORT_VERSION: u32 = 1;
@@ -55,7 +72,6 @@ pub enum RunReportStatus {
 /// One execution of a task. A task can run more than once in a run: two parents that each
 /// run the same nested task get an entry each.
 struct Entry {
-    key: TaskKey,
     name: String,
     args: Vec<String>,
     /// The versions of a matrix cell, for a task that runs as one.
@@ -70,6 +86,14 @@ struct Entry {
     lock_wait_since: Option<Instant>,
     /// How many times its commands ran, once they did.
     attempts: Option<u32>,
+    /// The entry whose `run` started the graph this one is in.
+    parent: Option<usize>,
+    tags: Vec<String>,
+    config_source: PathBuf,
+    /// Where it runs, once its job resolved that.
+    dir: Option<PathBuf>,
+    /// The artifact cache key it was looked up under.
+    cache_key: Option<String>,
 }
 
 impl Entry {
@@ -81,9 +105,32 @@ impl Entry {
     }
 }
 
+/// How the target of an [`Edge`] was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Resolution {
+    /// In the graph that declares the edge.
+    Scheduled,
+    /// Left out of that graph, because the task that started it had seen it finish.
+    CompletedEarlier,
+}
+
+/// A declaration that links two entries.
+#[derive(Debug, Serialize)]
+struct Edge {
+    from: usize,
+    kind: TaskEdgeKind,
+    to: Option<usize>,
+    /// The name of the target when `to` cannot say which entry it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to_task: Option<String>,
+    resolution: Resolution,
+}
+
 #[derive(Default)]
 struct State {
     tasks: Vec<Entry>,
+    edges: Vec<Edge>,
     timed_out: bool,
 }
 
@@ -92,11 +139,21 @@ struct State {
 pub struct RunReport {
     started: (SystemTime, Instant),
     state: Mutex<State>,
+    /// Unique to the run, on any machine: runs on several can share a report directory.
+    run_id: String,
+    /// The report has graph detail.
+    graph: bool,
+    /// `--report-dir`.
+    dir: Option<PathBuf>,
+    /// The run got the directory from the task that started it.
+    dir_inherited: bool,
 }
 
 #[derive(Serialize)]
 struct TaskJson<'a> {
-    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<usize>,
+    name: String,
     args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     matrix: Option<&'a crate::task::task_matrix::MatrixCell>,
@@ -107,6 +164,23 @@ struct TaskJson<'a> {
     ended_at: Option<String>,
     lock_wait_ms: Option<u128>,
     attempts: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<TaskProvenanceJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct TaskProvenanceJson<'a> {
+    parent: Option<usize>,
+    tags: Vec<String>,
+    config_source: String,
+    dir: Option<String>,
+    cache: CacheJson<'a>,
+}
+
+#[derive(Serialize)]
+struct CacheJson<'a> {
+    cache_key: Option<&'a str>,
+    restored: bool,
 }
 
 #[derive(Serialize)]
@@ -117,6 +191,16 @@ struct RunJson<'a> {
     ended_at: String,
     duration_ms: u128,
     tasks: Vec<TaskJson<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<RunProvenanceJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct RunProvenanceJson<'a> {
+    run_id: &'a str,
+    /// The task of another run that started this one, as `<run_id>:<id>`.
+    parent: Option<String>,
+    edges: Vec<Edge>,
 }
 
 /// Redacts an argument as terminal output is, with every redaction the run registered by the
@@ -124,6 +208,10 @@ struct RunJson<'a> {
 /// when the task starts, after it was scheduled.
 fn redact_arg(arg: &str) -> String {
     mise_util::redactions::redact_output_in_arg(arg)
+}
+
+fn redact_path(path: &Path) -> String {
+    redact_arg(&path.to_string_lossy())
 }
 
 fn timestamp(time: SystemTime) -> String {
@@ -143,25 +231,48 @@ impl RunReport {
         Self {
             started: (SystemTime::now(), Instant::now()),
             state: Mutex::new(State::default()),
+            run_id: uuid::Uuid::new_v4().to_string(),
+            graph: false,
+            dir: None,
+            dir_inherited: false,
         }
     }
 
-    /// The index of an entry for `task` that has not started, added if there is none.
-    fn unstarted(state: &mut State, task: &Task) -> usize {
-        let key = task_key(task);
-        match state
-            .tasks
-            .iter()
-            .position(|e| e.key == key && e.started.is_none() && e.ended.is_none())
-        {
-            Some(i) => i,
-            None => Self::add(state, key, task),
-        }
+    /// Adds IDs, edges and provenance to the report.
+    pub fn with_graph(mut self, graph: bool) -> Self {
+        self.graph = graph;
+        self
     }
 
-    fn add(state: &mut State, key: TaskKey, task: &Task) -> usize {
+    /// Publishes the report in `dir`, an absolute path, under a name no other run uses.
+    pub fn with_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.dir = dir;
+        self
+    }
+
+    /// Only warns when the report cannot be written in the directory. Nobody asked the run for
+    /// that report, and the task that started it may be in a sandbox that denies the write.
+    pub fn with_dir_inherited(mut self, inherited: bool) -> Self {
+        self.dir_inherited = inherited;
+        self
+    }
+
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    /// Whether the report wants what only graph detail shows.
+    pub(crate) fn has_graph(&self) -> bool {
+        self.graph
+    }
+
+    /// What a `mise run` that the task `id` starts names as its parent.
+    pub(crate) fn parent_ref(&self, id: usize) -> Option<String> {
+        self.graph.then(|| format!("{}:{id}", self.run_id))
+    }
+
+    fn add(state: &mut State, task: &Task, parent: Option<usize>) -> usize {
         state.tasks.push(Entry {
-            key,
             name: task.name.clone(),
             args: task.args.clone(),
             matrix: task.matrix_cell.clone(),
@@ -172,23 +283,76 @@ impl RunReport {
             lock_wait: Duration::ZERO,
             lock_wait_since: None,
             attempts: None,
+            parent,
+            tags: task.tags.clone(),
+            config_source: task.config_source.clone(),
+            dir: None,
+            cache_key: None,
         });
         state.tasks.len() - 1
     }
 
-    /// Lists a task the run will try to run. Each graph the run schedules lists a task once,
-    /// so a task two parents run is listed twice, and one that only one of them reaches stays
-    /// `not_run` in the other. Its arguments are redacted when the report is written.
-    pub fn schedule(&self, task: &Task) {
-        Self::add(&mut self.state.lock().unwrap(), task_key(task), task);
+    /// Lists every task `deps` will try to run and binds each to its entry. Each graph lists a
+    /// task once, so a task two parents run is listed twice, and one that only one of them
+    /// reaches stays `not_run` in the other. `parent` is the entry whose `run` made the graph.
+    pub fn schedule_graph(&self, deps: &mut Deps, parent: Option<usize>) {
+        let mut state = self.state.lock().unwrap();
+        let ids: HashMap<TaskKey, usize> = deps
+            .all_in_creation_order()
+            .into_iter()
+            .map(|task| (task_key(task), Self::add(&mut state, task, parent)))
+            .collect();
+        if self.graph {
+            let edge = |from, to: &TaskKey, kind| {
+                let (to_id, resolution) = match ids.get(to) {
+                    Some(id) => (Some(*id), Resolution::Scheduled),
+                    None => (deps.report_id(to), Resolution::CompletedEarlier),
+                };
+                Edge {
+                    from,
+                    kind,
+                    to: to_id,
+                    to_task: to_id.is_none().then(|| to.0.clone()),
+                    resolution,
+                }
+            };
+            if let Some(parent) = parent {
+                let roots = deps.roots().iter();
+                state
+                    .edges
+                    .extend(roots.map(|root| edge(parent, root, TaskEdgeKind::Run)));
+            }
+            // A task the graph left out made its own edges when it was scheduled.
+            let declared = deps.declared_edges().iter().unique();
+            state.edges.extend(
+                declared.filter_map(|(from, to, kind)| Some(edge(*ids.get(from)?, to, *kind))),
+            );
+        }
+        drop(state);
+        deps.bind_report_ids(ids);
     }
 
-    /// Records that a task started, and returns the id [`RunReport::finish`] takes.
-    pub fn start(&self, task: &Task) -> usize {
-        let mut state = self.state.lock().unwrap();
-        let id = Self::unstarted(&mut state, task);
-        state.tasks[id].started = Some((SystemTime::now(), Instant::now()));
+    /// Records that the job of `task`, a node of `deps`, started, and returns its entry's ID.
+    pub fn start_task(&self, deps: &Deps, task: &Task) -> usize {
+        let id = deps
+            .report_id(&task_key(task))
+            .unwrap_or_else(|| Self::add(&mut self.state.lock().unwrap(), task, None));
+        self.start(id);
         id
+    }
+
+    fn start(&self, id: usize) {
+        self.state.lock().unwrap().tasks[id].started = Some((SystemTime::now(), Instant::now()));
+    }
+
+    /// Records the directory a started task runs in.
+    pub(crate) fn record_dir(&self, id: usize, dir: PathBuf) {
+        self.state.lock().unwrap().tasks[id].dir = Some(dir);
+    }
+
+    /// Records the key a started task is looked up under in the artifact cache.
+    pub(crate) fn record_cache_key(&self, id: usize, key: &str) {
+        self.state.lock().unwrap().tasks[id].cache_key = Some(key.to_string());
     }
 
     /// Records that a started task has to wait for a lock. A task still waiting when it
@@ -269,9 +433,14 @@ impl RunReport {
         let tasks = state
             .tasks
             .iter()
-            .sorted_by_key(|e| (e.started.is_none(), e.started.map(|(_, at)| at)))
-            .map(|e| TaskJson {
-                name: &e.name,
+            .enumerate()
+            .sorted_by_key(|(_, e)| (e.started.is_none(), e.started.map(|(_, at)| at)))
+            .map(|(id, e)| TaskJson {
+                id: self.graph.then_some(id),
+                name: match self.graph {
+                    true => redact_arg(&e.name),
+                    false => e.name.clone(),
+                },
                 args: e.args.iter().map(|arg| redact_arg(arg)).collect(),
                 matrix: e.matrix.as_ref(),
                 status: e.status,
@@ -284,8 +453,32 @@ impl RunReport {
                 ended_at: e.ended.map(|(t, _)| timestamp(t)),
                 lock_wait_ms: e.started.map(|_| e.lock_wait.as_millis()),
                 attempts: e.attempts,
+                provenance: self.graph.then(|| TaskProvenanceJson {
+                    parent: e.parent,
+                    tags: e.tags.iter().map(|tag| redact_arg(tag)).collect(),
+                    config_source: redact_path(&e.config_source),
+                    dir: e.dir.as_deref().map(redact_path),
+                    cache: CacheJson {
+                        cache_key: e.cache_key.as_deref(),
+                        restored: e.status == TaskReportStatus::Cached,
+                    },
+                }),
             })
             .collect();
+        let provenance = self.graph.then(|| RunProvenanceJson {
+            run_id: &self.run_id,
+            parent: std::env::var(REPORT_PARENT_ENV)
+                .ok()
+                .filter(|parent| !parent.is_empty()),
+            edges: state
+                .edges
+                .iter()
+                .map(|edge| Edge {
+                    to_task: edge.to_task.as_deref().map(redact_arg),
+                    ..*edge
+                })
+                .collect(),
+        });
         let json = RunJson {
             version: REPORT_VERSION,
             status,
@@ -293,14 +486,28 @@ impl RunReport {
             ended_at: timestamp(now.0),
             duration_ms: (now.1 - self.started.1).as_millis(),
             tasks,
+            provenance,
         };
         Ok(serde_json::to_string_pretty(&json)? + "\n")
     }
 
-    /// Writes the report to `path`, replacing it atomically so a reader never sees half.
-    pub fn write(&self, path: &Path, run_failed: bool, interrupted: bool) -> Result<()> {
-        let json = self.to_json(run_failed, interrupted)?;
-        crate::file::write_atomic(path, json)
+    /// Publishes `json` in the report directory, if there is one. The file is renamed into
+    /// place when it is whole, from a name that does not end in `.json`.
+    fn publish(&self, json: &str) -> Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        let path = dir.join(format!("{}.json", self.run_id));
+        let written = crate::file::create_dir_all(dir)
+            .and_then(|_| crate::file::write_atomic(&path, json))
+            .wrap_err_with(|| format!("failed to write {}", display_path(&path)));
+        match written {
+            Err(err) if self.dir_inherited => {
+                warn!("{err:#}");
+                Ok(())
+            }
+            written => written,
+        }
     }
 }
 
@@ -310,14 +517,15 @@ impl RunReport {
 /// future instead of letting it return, so the write must also happen on drop. That run is
 /// reported as cancelled.
 pub struct RunReportWriter {
-    path: PathBuf,
+    /// `--report-file`. The report directory is the report's own.
+    path: Option<PathBuf>,
     report: Arc<RunReport>,
     written: bool,
     child_report_dir: Option<tempfile::TempDir>,
 }
 
 impl RunReportWriter {
-    pub fn new(path: PathBuf, report: Arc<RunReport>) -> Self {
+    pub fn new(path: Option<PathBuf>, report: Arc<RunReport>) -> Self {
         Self {
             path,
             report,
@@ -326,8 +534,14 @@ impl RunReportWriter {
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// `--report-dir`, which a `mise` child publishes its report in by itself.
+    pub fn report_dir(&self) -> Option<&Path> {
+        self.report.dir()
+    }
+
+    /// Whether [`Self::report_dir`] was inherited from an enclosing task run.
+    pub fn report_dir_inherited(&self) -> bool {
+        self.report.dir_inherited
     }
 
     /// Gives the child a private staging path. The writer keeps it through
@@ -354,16 +568,34 @@ impl RunReportWriter {
     fn write(&self, run_failed: bool, interrupted: bool) -> Result<()> {
         if let Some(dir) = &self.child_report_dir {
             match std::fs::read(dir.path().join("report.json")) {
-                Ok(bytes) => return crate::file::write_atomic(&self.path, bytes),
+                // It is in the report directory already: a run writes its file last.
+                Ok(bytes) => return self.write_file(&bytes),
                 // The child may have failed or been interrupted before writing.
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound && run_failed => {}
                 Err(err) => {
-                    self.report.write(&self.path, true, interrupted)?;
+                    self.write_own(true, interrupted)?;
                     return Err(err).wrap_err("failed to read the child task report");
                 }
             }
         }
-        self.report.write(&self.path, run_failed, interrupted)
+        self.write_own(run_failed, interrupted)
+    }
+
+    /// Writes this run's report wherever it was asked for, one place failing or not.
+    fn write_own(&self, run_failed: bool, interrupted: bool) -> Result<()> {
+        let json = self.report.to_json(run_failed, interrupted)?;
+        let published = self.report.publish(&json);
+        self.write_file(json.as_bytes())?;
+        published
+    }
+
+    /// Replaces the report file atomically, so a reader never sees half.
+    fn write_file(&self, bytes: &[u8]) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        crate::file::write_atomic(path, bytes)
+            .wrap_err_with(|| format!("failed to write {}", display_path(path)))
     }
 }
 
@@ -373,10 +605,7 @@ impl Drop for RunReportWriter {
             return;
         }
         if let Err(err) = self.write(true, true) {
-            warn!(
-                "failed to write {}: {err:#}",
-                crate::file::display_path(&self.path)
-            );
+            warn!("{err:#}");
         }
     }
 }
@@ -392,6 +621,16 @@ mod tests {
         }
     }
 
+    fn schedule(report: &RunReport, task: &Task) -> usize {
+        RunReport::add(&mut report.state.lock().unwrap(), task, None)
+    }
+
+    fn start(report: &RunReport, task: &Task) -> usize {
+        let id = schedule(report, task);
+        report.start(id);
+        id
+    }
+
     fn report_json(report: &RunReport, run_failed: bool) -> serde_json::Value {
         serde_json::from_str(&report.to_json(run_failed, false).unwrap()).unwrap()
     }
@@ -404,15 +643,15 @@ mod tests {
             args: vec!["x".to_string()],
             ..task("b")
         };
-        report.schedule(&a);
-        report.schedule(&b);
-        report.schedule(&c);
-        let id = report.start(&b);
-        report.finish(id, TaskReportStatus::Failed, Some(3));
+        let a = schedule(&report, &a);
+        let b = schedule(&report, &b);
+        schedule(&report, &c);
+        report.start(b);
+        report.finish(b, TaskReportStatus::Failed, Some(3));
         // Two starts in the same tick would keep schedule order.
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let id = report.start(&a);
-        report.finish(id, TaskReportStatus::Passed, Some(0));
+        report.start(a);
+        report.finish(a, TaskReportStatus::Passed, Some(0));
 
         let json = report_json(&report, true);
         assert_eq!(json["status"], "failed");
@@ -435,13 +674,13 @@ mod tests {
     fn a_task_that_passes_on_a_retry_is_flaky() {
         let report = RunReport::new();
         let (a, b, c) = (task("a"), task("b"), task("c"));
-        let id = report.start(&a);
+        let id = start(&report, &a);
         report.record_attempts(id, 2);
         report.finish(id, TaskReportStatus::Passed, Some(0));
-        let id = report.start(&b);
+        let id = start(&report, &b);
         report.record_attempts(id, 3);
         report.finish(id, TaskReportStatus::Failed, Some(1));
-        let id = report.start(&c);
+        let id = start(&report, &c);
         report.record_attempts(id, 1);
         report.finish(id, TaskReportStatus::Passed, Some(0));
 
@@ -464,7 +703,7 @@ mod tests {
     fn a_task_still_running_at_a_timeout_is_cancelled() {
         let report = RunReport::new();
         let a = task("a");
-        report.start(&a);
+        start(&report, &a);
         report.mark_timed_out();
 
         let json = report_json(&report, true);
@@ -477,8 +716,8 @@ mod tests {
     fn counts_lock_waits_and_only_them() {
         let report = RunReport::new();
         let (a, b, c) = (task("a"), task("b"), task("c"));
-        report.schedule(&c);
-        let id = report.start(&a);
+        schedule(&report, &c);
+        let id = start(&report, &a);
         // Two waits add up; the time between them is not one. The instants are given, so
         // the sum is exact however the test is scheduled.
         let t0 = Instant::now();
@@ -488,7 +727,7 @@ mod tests {
             entry.end_lock_wait(t0 + Duration::from_millis(start + 20));
         }
         report.finish(id, TaskReportStatus::Passed, Some(0));
-        let id = report.start(&b);
+        let id = start(&report, &b);
         report.finish(id, TaskReportStatus::Passed, Some(0));
 
         let json = report_json(&report, false);
@@ -502,11 +741,11 @@ mod tests {
         let report = RunReport::new();
         let (a, b) = (task("a"), task("b"));
         // One task fails while waiting, one is still waiting when the report is written.
-        let failed = report.start(&a);
+        let failed = start(&report, &a);
         report.start_lock_wait(failed);
         std::thread::sleep(Duration::from_millis(20));
         report.finish(failed, TaskReportStatus::Failed, Some(1));
-        let waiting = report.start(&b);
+        let waiting = start(&report, &b);
         report.start_lock_wait(waiting);
         std::thread::sleep(Duration::from_millis(20));
 
@@ -520,7 +759,7 @@ mod tests {
     fn a_task_killed_by_the_timeout_is_cancelled() {
         let report = RunReport::new();
         let a = task("a");
-        let id = report.start(&a);
+        let id = start(&report, &a);
         report.mark_timed_out();
         report.finish(id, TaskReportStatus::Failed, None);
 
@@ -534,7 +773,7 @@ mod tests {
     fn a_task_abandoned_before_it_started_is_not_run() {
         let report = RunReport::new();
         let a = task("a");
-        let id = report.start(&a);
+        let id = start(&report, &a);
         report.finish(id, TaskReportStatus::NotRun, None);
 
         let json = report_json(&report, false);
@@ -546,9 +785,9 @@ mod tests {
     fn skipped_and_cached_tasks_pass_the_run() {
         let report = RunReport::new();
         let (a, b) = (task("a"), task("b"));
-        let id = report.start(&a);
+        let id = start(&report, &a);
         report.finish(id, TaskReportStatus::Skipped, None);
-        let id = report.start(&b);
+        let id = start(&report, &b);
         report.finish(id, TaskReportStatus::Cached, None);
 
         let json = report_json(&report, false);
@@ -567,7 +806,7 @@ mod tests {
             ],
             ..task("a")
         };
-        report.schedule(&a);
+        schedule(&report, &a);
         // A task's `redact = true` env values are registered when it starts.
         {
             let mut redactor = mise_util::redactions::GLOBAL_REDACTOR.lock().unwrap();
@@ -586,10 +825,13 @@ mod tests {
     fn an_argument_that_is_a_registered_url_is_hidden_whole() {
         let url = "https://run-report-host-7d2e.example/private?token=T&path=HIDDEN";
         let report = RunReport::new();
-        report.schedule(&Task {
-            args: vec![url.to_string()],
-            ..task("a")
-        });
+        schedule(
+            &report,
+            &Task {
+                args: vec![url.to_string()],
+                ..task("a")
+            },
+        );
         {
             let mut redactor = mise_util::redactions::GLOBAL_REDACTOR.lock().unwrap();
             *redactor = redactor.with_additional([url.to_string()]);
@@ -604,8 +846,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");
         let report = Arc::new(RunReport::new());
-        report.schedule(&task("a"));
-        drop(RunReportWriter::new(path.clone(), report));
+        schedule(&report, &task("a"));
+        drop(RunReportWriter::new(Some(path.clone()), report));
 
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -617,7 +859,7 @@ mod tests {
     fn a_finished_writer_writes_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");
-        let writer = RunReportWriter::new(path.clone(), Arc::new(RunReport::new()));
+        let writer = RunReportWriter::new(Some(path.clone()), Arc::new(RunReport::new()));
         writer.finish(false, false).unwrap();
 
         let json: serde_json::Value =
@@ -630,10 +872,10 @@ mod tests {
         let report = RunReport::new();
         let a = task("a");
         // Two parents schedule and run the same nested task at the same time.
-        report.schedule(&a);
-        report.schedule(&a);
-        let first = report.start(&a);
-        let second = report.start(&a);
+        let first = schedule(&report, &a);
+        let second = schedule(&report, &a);
+        report.start(first);
+        report.start(second);
         report.finish(first, TaskReportStatus::Failed, Some(1));
         report.finish(second, TaskReportStatus::Passed, Some(0));
 
@@ -652,9 +894,9 @@ mod tests {
     fn a_task_scheduled_twice_and_run_once_keeps_a_not_run_entry() {
         let report = RunReport::new();
         let a = task("a");
-        report.schedule(&a);
-        report.schedule(&a);
-        let id = report.start(&a);
+        let id = schedule(&report, &a);
+        schedule(&report, &a);
+        report.start(id);
         report.finish(id, TaskReportStatus::Passed, Some(0));
 
         let json = report_json(&report, false);
@@ -672,5 +914,97 @@ mod tests {
         let json = report_json(&RunReport::new(), true);
         assert_eq!(json["status"], "failed");
         assert_eq!(json["tasks"].as_array().unwrap().len(), 0);
+    }
+
+    /// The complete reports in `dir`, panicking on one that is not whole.
+    fn read_reports(dir: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .map(|path| {
+                let bytes = std::fs::read(&path).unwrap();
+                serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|err| panic!("{} is not whole: {err}", path.display()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reader_of_the_report_directory_never_sees_a_partial_report() {
+        const WRITERS: usize = 4;
+        const RUNS: usize = 10;
+        let dir = tempfile::tempdir().unwrap();
+        // Long enough to need many writes, and written many times over while being read.
+        let long = Task {
+            args: vec!["x".repeat(1024); 1024],
+            ..task("a")
+        };
+        let reads = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..RUNS {
+                            let report = RunReport::new().with_dir(Some(dir.path().to_path_buf()));
+                            schedule(&report, &long);
+                            RunReportWriter::new(None, Arc::new(report))
+                                .finish(false, false)
+                                .unwrap();
+                        }
+                    })
+                })
+                .collect();
+            let mut reads = 0;
+            while writers.iter().any(|writer| !writer.is_finished()) {
+                reads += read_reports(dir.path()).len();
+            }
+            reads
+        });
+        assert!(reads > 0, "nothing was read while reports were written");
+        assert_eq!(read_reports(dir.path()).len(), WRITERS * RUNS);
+        // Nothing else is left behind, such as a temporary file.
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            WRITERS * RUNS
+        );
+    }
+
+    #[test]
+    fn a_report_file_that_cannot_be_written_does_not_stop_the_directory_report() {
+        let root = tempfile::tempdir().unwrap();
+        let reports = root.path().join("reports");
+        let report = Arc::new(RunReport::new().with_dir(Some(reports.clone())));
+        let missing = root.path().join("missing/report.json");
+        let err = RunReportWriter::new(Some(missing), report)
+            .finish(false, false)
+            .unwrap_err();
+        assert!(err.to_string().starts_with("failed to write"), "{err}");
+        assert_eq!(read_reports(&reports).len(), 1);
+    }
+
+    /// With `mise run --at`, the child publishes its report in the directory itself, and this
+    /// writer only does when the child wrote none.
+    #[test]
+    fn the_directory_gets_one_report_whether_or_not_a_child_wrote_it() {
+        for child_wrote in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (reports, file) = (root.path().join("reports"), root.path().join("file.json"));
+            let new = |path| {
+                let report = RunReport::new().with_dir(Some(reports.clone()));
+                RunReportWriter::new(Some(path), Arc::new(report))
+            };
+            let mut writer = new(file.clone());
+            let staged = writer.stage_child_report(root.path()).unwrap();
+            if child_wrote {
+                new(staged).finish(true, false).unwrap();
+            }
+            writer.finish(true, false).unwrap();
+
+            let published = read_reports(&reports);
+            assert_eq!(published.len(), 1);
+            let copy: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(copy, published[0]);
+        }
     }
 }

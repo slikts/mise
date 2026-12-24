@@ -306,12 +306,20 @@ async fn register(
     Ok((runtime.bin, state.namespace))
 }
 
+fn daemon_unset_vars() -> String {
+    let mut vars = Vec::with_capacity(1 + mise_util::env::TASK_REPORT_ENV_VARS.len());
+    vars.push("PITCHFORK_CONFIG");
+    vars.extend_from_slice(mise_util::env::TASK_REPORT_ENV_VARS);
+    vars.join(" ")
+}
+
 fn start_command(bin: &Path, root: &Path, ids: &[String]) -> String {
     let ids: Vec<String> = ids.iter().map(super::presets::quote).collect();
     background(
         &format!(
-            "cd {} && unset PITCHFORK_CONFIG; {} start {} >/dev/null 2>&1",
+            "cd {} && unset {}; {} start {} >/dev/null 2>&1",
             super::presets::quote(root.to_string_lossy()),
+            daemon_unset_vars(),
             super::presets::quote(bin.to_string_lossy()),
             ids.join(" "),
         ),
@@ -335,7 +343,8 @@ fn background(command: &str, failure: &str) -> String {
 fn session_command(bin: &std::path::Path, root: &std::path::Path, pid: u32, enter: bool) -> String {
     let action = if enter { "enter" } else { "leave" };
     let command = format!(
-        "unset PITCHFORK_CONFIG; {} project {action} --pid {pid} --directory {} >/dev/null 2>&1",
+        "unset {}; {} project {action} --pid {pid} --directory {} >/dev/null 2>&1",
+        daemon_unset_vars(),
         super::presets::quote(bin.to_string_lossy()),
         super::presets::quote(root.to_string_lossy()),
     );
@@ -345,4 +354,28 @@ fn session_command(bin: &std::path::Path, root: &std::path::Path, pid: u32, ente
             "mise: daemon session {action} failed; change directories or re-evaluate mise hook-env --force to retry; inspect mise daemons logs"
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_commands_unset_pitchfork_config_and_report_env() {
+        let bin = Path::new("/usr/local/bin/pitchfork");
+        let root = Path::new("/tmp/project");
+        let start = start_command(bin, root, &["web".to_string()]);
+        let enter = session_command(bin, root, 42, true);
+        let leave = session_command(bin, root, 42, false);
+        let expected_unset = format!(
+            "unset PITCHFORK_CONFIG {};",
+            mise_util::env::TASK_REPORT_ENV_VARS.join(" ")
+        );
+        for cmd in [&start, &enter, &leave] {
+            assert!(
+                cmd.contains(&expected_unset),
+                "expected `{expected_unset}` in `{cmd}`"
+            );
+        }
+    }
 }

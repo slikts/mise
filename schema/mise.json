@@ -3783,6 +3783,12 @@
               "description": "Download remote task files and task includes on every run instead of using the cached copy.",
               "type": "boolean"
             },
+            "report_detail": {
+              "default": "basic",
+              "description": "How much `mise run` reports say about each task.",
+              "type": "string",
+              "enum": ["basic", "graph"]
+            },
             "run_auto_install": {
               "default": true,
               "description": "Install missing tools automatically before tasks run.",

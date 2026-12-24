@@ -1790,6 +1790,7 @@ impl Bootstrap {
             outputs_archive: None,
             remote_worker: false,
             report_file: None,
+            report_dir: None,
             run_report: None,
             timeout: None,
             shard: None,

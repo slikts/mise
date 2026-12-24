@@ -43,6 +43,7 @@ fn validate_string_choices_checks_each_strict_setting() {
     settings.status.missing_tools = "always".into();
     settings.windows_shim_mode = "exe".into();
     settings.lockfile_mode = "generate".into();
+    settings.task.report_detail = "graph".into();
     assert!(settings.validate_string_choices().is_ok());
     let error = |settings: &Settings| settings.validate_string_choices().unwrap_err().to_string();
 
@@ -52,6 +53,9 @@ fn validate_string_choices_checks_each_strict_setting() {
     let mut bad = settings.clone();
     bad.status.missing_tools = "bogus".into();
     assert!(error(&bad).starts_with("invalid status.missing_tools value \"bogus\""));
+    let mut bad = settings.clone();
+    bad.task.report_detail = "bogus".into();
+    assert!(error(&bad).starts_with("invalid task.report_detail value \"bogus\""));
     let mut bad = settings;
     bad.windows_shim_mode = "bogus".into();
     assert!(error(&bad).starts_with("invalid windows_shim_mode value \"bogus\""));

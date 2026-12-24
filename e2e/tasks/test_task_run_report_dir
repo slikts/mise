@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p sub
+cat <<'TOML' >mise.toml
+[settings]
+experimental = true
+
+[tasks.leaf]
+run = "true"
+
+[tasks.a]
+run = "true"
+
+[tasks."--report-dir"]
+run = "true"
+
+[tasks.bad]
+run = "exit 3"
+
+# Starts a mise run that cannot write in the report directory, as in a sandbox.
+[tasks.blocks]
+run = "touch blocked && mise run leaf && rm blocked"
+
+# Runs an arbitrary command inside a task to exercise nested report-dir cases.
+[tasks.nested]
+run = 'eval "$CMD"'
+
+# Unsets MISE_TASK_REPORT_DIR in task env so nested runs write no report.
+[tasks.unset-env]
+env = { MISE_TASK_REPORT_DIR = false }
+run = "mise run leaf"
+
+# Task env sets MISE_TASK_REPORT_DIR explicitly.
+[tasks.config-env]
+env = { MISE_TASK_REPORT_DIR = "taken" }
+run = "mise run leaf"
+
+# Starts a mise run in another directory, where a relative path means something else.
+[tasks.outer]
+dir = "sub"
+run = "mise run leaf"
+
+[tasks.dry]
+run = "mise run --dry-run leaf"
+
+# Passes on its second attempt.
+[tasks.flaky]
+retry = 1
+run = 'test -e tried || { touch tried; exit 1; }'
+
+[tasks.needs-leaf]
+depends = ["leaf"]
+run = "true"
+
+[tasks.nests]
+run = [{ task = "flaky" }, { task = "leaf" }, { task = "needs-leaf" }]
+
+# The middle run has no graph detail, so it has no ID for the inner one to name.
+[tasks.basic-middle]
+run = "MISE_TASK_REPORT_DETAIL=basic mise run graph-inner"
+
+[tasks.graph-inner]
+run = "MISE_TASK_REPORT_DETAIL=graph mise run leaf"
+
+[tasks.parent-env]
+run = 'echo "parent=${MISE_TASK_REPORT_PARENT:-unset}"'
+TOML
+
+count() { find "$1" -mindepth 1 | wc -l | tr -d ' '; }
+# The reports in directory $1 as one array.
+all() { jq -s "$2" "$1"/*.json; }
+export -f count all
+
+# A relative directory is the caller's, for the nested run too.
+mise run --report-dir reports outer
+assert "count reports" "2"
+assert "test -e sub/reports && echo exists || echo missing" "missing"
+assert_json "all reports '[.[].tasks[].name] | sort'" '["leaf", "outer"]'
+# Without graph detail there is nothing to link them.
+assert_json "all reports 'map(has(\"provenance\"))'" '[false, false]'
+
+# The variable does the same for a bare `mise <task>`.
+MISE_TASK_REPORT_DIR=bare mise leaf
+assert "count bare" "1"
+
+# A dry run writes nothing, and a task may start one.
+mise run --report-dir dry --dry-run leaf
+assert "test -e dry && echo exists || echo missing" "missing"
+mise run --report-dir dry dry
+assert "count dry" "1"
+
+# A nested run that cannot write its report still passes: only the outer one was asked for it.
+assert_contains "mise run --report-dir blocked blocks 2>&1" "failed to write"
+assert "count blocked" "1"
+touch taken
+assert_fail "mise run --report-dir taken leaf" "failed to write"
+
+# An explicit report directory inside a task still fails when it cannot be written,
+# whether passed on the command or set in task env, and with or without an outer directory.
+assert_fail "CMD='MISE_TASK_REPORT_DIR=taken mise run leaf' mise run nested" "failed to write"
+assert_fail "CMD='MISE_TASK_REPORT_DIR=taken mise run leaf' mise run --report-dir reports-explicit nested" "failed to write"
+assert_fail "mise run config-env" "failed to write"
+assert_fail "mise run --report-dir reports-config config-env" "failed to write"
+
+# `--report-dir ""` and `MISE_TASK_REPORT_DIR=""` switch off an inherited directory.
+CMD='mise run --report-dir "" outer' mise run --report-dir disabled-dir nested
+assert "count disabled-dir" "1"
+CMD='MISE_TASK_REPORT_DIR="" mise run leaf && MISE_TASK_REPORT_DIR="" mise leaf' mise run --report-dir disabled-env-dir nested
+assert "count disabled-env-dir" "1"
+mkdir disabled-sandbox
+MISE_TASK_REPORT_DIR="$PWD/disabled-sandbox" mise run --report-dir "" --deny-env --allow-env 'MISE_*' outer
+assert "count disabled-sandbox" "0"
+# `--deny-env --allow-env 'MISE_*'` drops the internal inherited dir cleanly; allowing `__MISE_*`
+# keeps it as inherited so an unwritable dir still warns and exits 0.
+rm -rf blocked
+mise run --report-dir blocked --deny-env --allow-env 'MISE_*' blocks
+assert "count blocked" "1"
+rm -rf blocked
+assert_contains "mise run --report-dir blocked --deny-env --allow-env '__MISE_*' blocks 2>&1" "failed to write"
+assert "count blocked" "1"
+
+# Explicit `--report-dir` / `MISE_TASK_REPORT_DIR` fails even when naming the inherited path,
+# after a lone `-` flag value, through `mise x` (`[env]` override or `env -u`), or under `__MISE_*`.
+mkdir -p exec-unset exec-same
+printf '[env]\nMISE_TASK_REPORT_DIR = false\n' >exec-unset/mise.toml
+printf '[env]\nMISE_TASK_REPORT_DIR = "%s/blocked-case"\n' "$PWD" >exec-same/mise.toml
+for cmd in \
+  'mise run --report-dir "$PWD/blocked-case" leaf' \
+  'mise run --tag - --report-dir "$PWD/blocked-case" leaf' \
+  'mise run --allow-env - --report-dir "$PWD/blocked-case" leaf' \
+  'mise -C exec-unset x -- sh -c '\''MISE_TASK_REPORT_DIR="$1" mise run leaf'\'' _ "$PWD/blocked-case"' \
+  'mise -C exec-same x -- mise run leaf' \
+  'env -u MISE_TASK_REPORT_DIR mise x -- sh -c '\''MISE_TASK_REPORT_DIR="$1" mise run leaf'\'' _ "$PWD/blocked-case"'; do
+  export CMD="touch blocked-case && $cmd && rm blocked-case"
+  assert_fail "mise run --report-dir blocked-case nested" "failed to write"
+  rm -f blocked-case
+done
+export CMD='touch blocked-case && MISE_TASK_REPORT_DIR="$PWD/blocked-case" mise run leaf && rm blocked-case'
+assert_fail "mise run --report-dir blocked-case --deny-env --allow-env '__MISE_*' --allow-env CMD nested" "failed to write"
+rm -f blocked-case
+unset CMD
+
+# A task named `--report-dir` after `:::` is a task name, not the flag, so inherited dir still warns.
+assert_contains "CMD='touch blocked-colon && mise run a ::: --report-dir && rm blocked-colon' mise run --report-dir blocked-colon nested 2>&1" "failed to write"
+assert "count blocked-colon" "1"
+
+# `mise x` with `--deny-env --allow-env 'MISE_*'` or `[env] MISE_TASK_REPORT_DIR = false` drops inheritance.
+CMD="touch blocked-exec && mise x --deny-env --allow-env 'MISE_*' -- mise run leaf && rm blocked-exec" mise run --report-dir blocked-exec nested
+assert "count blocked-exec" "1"
+CMD="mise -C exec-unset x --deny-env --allow-env 'MISE_*' -- mise run leaf" mise run --report-dir exec-unset-sandbox-dir nested
+assert "count exec-unset-sandbox-dir" "1"
+CMD="mise -C exec-unset x -- mise run leaf" mise run --report-dir exec-unset-plain-dir nested
+assert "count exec-unset-plain-dir" "1"
+
+# `env = { MISE_TASK_REPORT_DIR = false }` switches off the report directory for nested runs.
+mise run --report-dir unset-dir unset-env
+assert "count unset-dir" "1"
+
+# A failed run is in the directory too, the same as in the file.
+assert_fail "mise run --report-dir both --report-file both.json bad"
+assert "count both" "1"
+assert_json "jq -s '.[0] == .[1]' both.json both/*.json" 'true'
+
+# A nested task keeps its entry through a retry, and a dependency that the caller already ran
+# is that run of it.
+MISE_TASK_REPORT_DETAIL=graph mise run --report-file nests.json nests
+assert_json "jq -c '[.tasks[] | [.id, .name, .status, .provenance.parent]]' nests.json" '[
+  [0, "nests", "passed", null],
+  [1, "flaky", "flaky", 0],
+  [2, "leaf", "passed", 0],
+  [3, "needs-leaf", "passed", 0]
+]'
+assert_json "jq -c '[.provenance.edges[] | [.from, .kind, .to, .resolution]]' nests.json" '[
+  [0, "run", 1, "scheduled"],
+  [0, "run", 2, "scheduled"],
+  [0, "run", 3, "scheduled"],
+  [3, "depends", 2, "completed_earlier"]
+]'
+
+# The parent of a run is the task that started it, not one further out.
+MISE_TASK_REPORT_DETAIL=graph mise run --report-dir levels basic-middle
+assert "count levels" "3"
+assert_json "all levels 'map(select(.tasks[0].name == \"leaf\") | .provenance.parent)'" '[null]'
+
+# Nor does a sandbox that lets MISE_* through bring back the outer parent.
+assert_contains "MISE_TASK_REPORT_PARENT=outer:9 mise run --deny-env --allow-env 'MISE_*' parent-env" "parent=unset"
+
+# An unknown level is an error, not a report without the detail that was asked for.
+assert_fail "MISE_TASK_REPORT_DETAIL=grph mise run --report-file typo.json leaf" "invalid task.report_detail value"
